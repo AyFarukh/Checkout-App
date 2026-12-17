@@ -13,3 +13,5 @@ rewards/playwright-report/
 .loop-original-address.json
 
 rewards/.journey-*.json
+
+rewards/.inventory-*.json

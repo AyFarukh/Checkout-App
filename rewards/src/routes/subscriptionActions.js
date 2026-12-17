@@ -24,7 +24,7 @@ export function createSubscriptionActionRouter({service=loopActionService,readSe
       try {
         const body=path==='reschedule'?{...req.body,action:'reschedule',payload:{date:req.body?.date}}:req.body;
         const result=await service[method](req.subscriptionIdentity,body);
-        res.status(result.code==='ACTION_OUTCOME_UNKNOWN'?202:200).json(result);
+        res.status(result.operationState==='unknown'||result.code==='ACTION_OUTCOME_UNKNOWN'?202:200).json(result);
       }catch(error){subscriptionActionFailure(res,error);}
     });
   }

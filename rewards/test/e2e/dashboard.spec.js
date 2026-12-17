@@ -6,7 +6,7 @@ const assets=resolveSubscriptionThemeAssets();
 const labels={skip:'Skip next order',reschedule:'Reschedule',delay:'Delay','order-now':'Order now',frequency:'Change frequency',pause:'Pause subscription',cancel:'Cancel subscription','edit-products':'Edit products','edit-address':'Edit address',discount:'Discount code','order-note':'Order notes'};
 const fields={date:'Choose a new date',days:'Delay delivery by',intervalCount:'Every',interval:'Period',preponeFutureOrder:'Place an immediate order',confirmCancellation:'Confirm cancellation',confirmPause:'Confirm pause',lineId:'Product',quantity:'Quantity',value:null,firstName:'First name',lastName:'Last name',address1:'Address',city:'City',countryCode:'Country code',provinceCode:'State code',zip:'Postal code'};
 
-async function setup(page,{unknown=false,rejected=false,subscriptions,mutationsEnabled=true,recommendations="",orderError=false,omitCapabilities=false,hostStyles="",journey=null}={}) {
+async function setup(page,{failureCode=null,unknown=false,rejected=false,subscriptions,mutationsEnabled=true,recommendations="",orderError=false,omitCapabilities=false,hostStyles="",journey=null}={}) {
  const calls=[];let orderReads=0;
  await page.route('http://localhost:4124/**',async route=>{
   const path=new URL(route.request().url()).pathname;
@@ -18,8 +18,8 @@ async function setup(page,{unknown=false,rejected=false,subscriptions,mutationsE
   if(body)calls.push({path,body});
   if(path.endsWith('order-list')){orderReads++;if(orderError&&orderReads===1)return route.fulfill({status:503,json:{ok:false,code:'SUBSCRIPTION_SERVICE_UNAVAILABLE'}});return route.fulfill({json:{ok:true,subscriptionId:body.subscriptionId,kind:body.kind,orders:[{id:'21',status:body.kind==='schedule'?'UNPROCESSED':'PROCESSED',billingDate:'2027-01-14T10:00:00Z',shopifyOrderNumber:'1001'}]}});}
   if(path.endsWith('action-preview'))return route.fulfill({json:{ok:true,preview:true,previewToken:'fixture-preview',message:'Review and confirm.'}});
-  if(path.endsWith('action-execute'))return route.fulfill({status:unknown?202:200,json:unknown?{ok:false,applied:false,code:'ACTION_OUTCOME_UNKNOWN',message:'Outcome unknown. Check status.'}:rejected?{ok:false,applied:false,code:'LOOP_REJECTED',operationState:'rejected',retrySafe:true}:{ok:true,applied:true,verified:true}});
-  if(path.endsWith('action-status'))return route.fulfill({status:202,json:rejected?{ok:false,applied:false,code:'LOOP_REJECTED',operationState:'rejected',retrySafe:true}:{ok:false,applied:false,code:'ACTION_OUTCOME_UNKNOWN',message:'Still pending. Check status.'}});
+  if(path.endsWith('action-execute'))return route.fulfill({status:unknown?202:200,json:unknown?{ok:false,applied:false,code:failureCode||'ACTION_OUTCOME_UNKNOWN',message:'Outcome unknown. Check status.'}:rejected?{ok:false,applied:false,code:failureCode||'LOOP_REJECTED',operationState:'rejected',retrySafe:true}:{ok:true,applied:true,verified:true}});
+  if(path.endsWith('action-status'))return route.fulfill({status:202,json:rejected?{ok:false,applied:false,code:failureCode||'LOOP_REJECTED',operationState:'rejected',retrySafe:true}:{ok:false,applied:false,code:failureCode||'ACTION_OUTCOME_UNKNOWN',message:'Still pending. Check status.'}});
   const owned=(subscriptions??[baseSubscription()]).map(s=>omitCapabilities?s:{mutationAllowed:true,...s});
   return route.fulfill({json:{ok:true,...(omitCapabilities?{}:{mutationsEnabled}),subscriptions:owned}});
  });
@@ -284,3 +284,23 @@ test('fifth milestone promises 20 percent and completion has no further offer',a
 test('skip-reset journey and pending reward do not offer an unverified charge',async({page})=>{await setup(page,{journey:{...journeyFixture(0),resetCount:1}});await expect(page.getByText(/Your progress restarted after a skipped order/)).toBeVisible();await setup(page,{journey:journeyFixture(1,false)});await expect(page.getByRole('button',{name:'Ship now & unlock perks'})).toBeDisabled();await expect(page.getByText(/Your reward is awaiting confirmation/)).toBeVisible();});
 test('journey failure does not fabricate progress or hide subscription management',async({page})=>{await setup(page,{journey:'error'});await expect(page.getByText(/Your subscriber journey is temporarily unavailable/)).toBeVisible();await expect(page.getByRole('region',{name:'Subscriber journey'})).toHaveCount(0);await expect(page.getByRole('button',{name:'Edit address',exact:true})).toBeVisible();});
 test('paused subscriptions never fetch or show a reward journey',async({page})=>{const sub=baseSubscription();sub.status='PAUSED';let reads=0;page.on('request',r=>{if(r.url().endsWith('/journey'))reads++;});await setup(page,{subscriptions:[sub],journey:journeyFixture()});expect(reads).toBe(0);await expect(page.getByRole('region',{name:'Subscriber journey'})).toHaveCount(0);});
+
+for(const [code,message] of [
+ ['ORDER_INVENTORY_REVIEW_REQUIRED','An inventory issue was recorded for this order. Its outcome still needs confirmation. Contact support before trying again.'],
+ ['ORDER_PARTIAL_BILLING_REVIEW_REQUIRED','Some items may already have been billed. Contact support before placing another order.']
+])test(`inventory ${code} keeps one request through status checks and reload`,async({page})=>{
+ const calls=await setup(page,{unknown:true,failureCode:code});
+ await page.getByRole('button',{name:'Order now',exact:true}).click();const d=page.getByRole('dialog');
+ await d.getByLabel('Place an immediate order',{exact:true}).check();await d.getByRole('button',{name:'Review change',exact:true}).click();await d.getByRole('button',{name:'Confirm change',exact:true}).click();
+ await expect(d.getByText(message,{exact:true})).toBeVisible();await expect(d.getByRole('button',{name:'Review change',exact:true})).toBeHidden();
+ await d.getByRole('button',{name:'Check status',exact:true}).click();await expect(d.getByText(message,{exact:true})).toBeVisible();await page.reload();
+ await page.getByRole('button',{name:'Check pending change',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'Check status',exact:true}).click();
+ await expect(page.getByRole('dialog').getByText(message,{exact:true})).toBeVisible();expect(calls.filter(c=>c.path.endsWith('action-execute'))).toHaveLength(1);
+});
+test('operator-confirmed inventory rejection clears pending UI without claiming an order or resubmitting',async({page})=>{
+ const calls=await setup(page,{rejected:true,failureCode:'ORDER_NOT_PLACED_INVENTORY_CONFIRMED'});
+ await page.getByRole('button',{name:'Order now',exact:true}).click();const d=page.getByRole('dialog');await d.getByLabel('Place an immediate order',{exact:true}).check();await d.getByRole('button',{name:'Review change',exact:true}).click();await d.getByRole('button',{name:'Confirm change',exact:true}).click();
+ await expect(d.getByText('Support confirmed this order was not placed because a product was unavailable. Review your products before trying again.',{exact:true})).toBeVisible();
+ await expect(d.getByRole('button',{name:'Confirm change',exact:true})).toBeHidden();expect(calls.filter(c=>c.path.endsWith('action-execute'))).toHaveLength(1);
+ expect(await page.evaluate(()=>localStorage.getItem('ftr-subscription-pending:42347174'))).toBeNull();
+});

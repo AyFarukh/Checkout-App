@@ -43,3 +43,13 @@ test('an expired reward from the previous cycle is removed before a fresh earned
 test('production journey uses merchant scope and the same verified shared-lock write path',async()=>{const original=globalThis.fetch;globalThis.fetch=(url,options)=>original(String(url).replace('https://api.loopsubscriptions.com/admin/2026-04',provider.url),options);Object.assign(process.env,{NODE_ENV:'production',LOOP_JOURNEY_ALLOWED_SUBSCRIPTION_IDS:'55555',LOOP_ADMIN_SHOP:identity.shop,LOOP_PRODUCTION_MUTATIONS_ENABLED:'true',LOOP_ADMIN_API_URL:'https://api.loopsubscriptions.com/admin/2026-04'});provider.subscription.id=55555;provider.subscription.customer.shopifyId=987;provider.history=[paid(1)];const who={shop:identity.shop,customerId:'987'};try{await service.view(who,{subscriptionId:'55555'});const row=await SubscriberJourney.findOne({subscriptionId:'55555'});await service.reconcile(row);assert.equal(provider.writes.length,1);await service.assertOrderReady(who,'55555');}finally{globalThis.fetch=original;process.env.NODE_ENV='test';}});
 
 test('initial rollout excludes all subscriptions except the authorized test ID',async()=>{provider.subscription.id=55555;assert.equal((await service.view(identity,{subscriptionId:'55555'})).journey.enabled,false);assert.equal((await service.enroll(identity,'55555',{apply:true})).eligible,false);assert.equal(await SubscriberJourney.countDocuments(),0);assert.equal(provider.writes.length,0);});
+
+for(const [count,percent] of [[1,10],[4,20]])test(`Admin MANUAL response verifies ${percent}% reward and preserves unrelated benefits`,async()=>{
+ provider.journeyManualResponse=true;provider.history=Array.from({length:count},(_,i)=>paid(i+1));
+ provider.subscription.discounts=[{shopifyId:'base-benefit',title:'Base benefit',type:'MANUAL',targetType:'LINE_ITEM',value:{percentage:5},orderLimit:null,usageCount:0,isActive:true}];
+ provider.subscription.totalLineItemDiscountedPrice=95;const row=await enroll();await service.reconcile(row);
+ assert.equal((await service.view(identity,{subscriptionId:id})).journey.nextReward.applied,true);
+ assert.equal(provider.subscription.totalLineItemDiscountedPrice,Math.round(95*(1-percent/100)*100)/100);
+ assert.equal(provider.subscription.discounts[0].shopifyId,'base-benefit');
+ await service.reconcile(row);assert.equal(provider.writes.length,1);
+});

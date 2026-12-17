@@ -94,3 +94,7 @@ No production credentials, real Loop mutations, webhooks, deployments, account c
 - https://developer.loopwork.co/v2023.10/reference/list-order-history (history fields; implementation uses existing Admin 2026-04 base)
 - https://developer.loopwork.co/v2023.10/reference/webhooks
 - https://developer.loopwork.co/reference/verifying-webhook-signatures-loop
+
+## Inventory failures and safe order recovery
+
+See [LOOP-INVENTORY-RECOVERY.md](LOOP-INVENTORY-RECOVERY.md) for optional inventory-event diagnostics, partial-billing safeguards, the operator-only confirmed-failure recovery, and the consolidated questions for Loop. The original live Order now request is not resolved by deploying this code. Inventory scans default off, and reward automation remains subject to the existing live acceptance checks.

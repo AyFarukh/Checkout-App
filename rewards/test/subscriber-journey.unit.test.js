@@ -19,3 +19,8 @@ test('feature defaults off and refuses unverified manual discounts',()=>{assert.
 test('simultaneous skip wins over a potentially completing order',()=>{const at='2026-11-21';const p=journeyProgress({...seed,seedCount:4},[order(2,at)],[{key:'same-time',occurredAt:new Date(at)}]);assert.equal(p.finished,false);assert.equal(p.completed,1);});
 
 test('default rollout is the single authorized test subscription, all requires explicit selection',()=>{assert.deepEqual(journeyConfig({}).allowedIds,['42347174']);assert.equal(journeyConfig({}).all,false);assert.equal(journeyConfig({LOOP_JOURNEY_ALLOWED_SUBSCRIPTION_IDS:'all'}).all,true);});
+
+test('Admin manual percentage response is accepted only for line items and exact one-cycle evidence',()=>{
+ const d={title:'TEST10',type:'MANUAL',targetType:'LINE_ITEM',value:{__typename:'SubscriptionDiscountPercentageValue',percentage:10},orderLimit:1,usageCount:0,isActive:true};
+ assert.equal(rewardMatches(d,'TEST10',10),true);assert.equal(rewardMatches({...d,targetType:'SHIPPING_LINE'},'TEST10',10),false);assert.equal(rewardMatches({...d,value:{percentage:100}},'TEST10',10),false);assert.equal(rewardMatches({...d,orderLimit:10},'TEST10',10),false);assert.equal(rewardMatches({...d,usageCount:1},'TEST10',10),false);assert.equal(rewardMatches({...d,rejectionReason:'not applicable'},'TEST10',10),false);
+});

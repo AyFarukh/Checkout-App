@@ -16,6 +16,9 @@ const actionDescriptions={
 const pendingMessage='We are still confirming your update. Check its status before making another change.';
 const actionMessages={
  ACTION_OUTCOME_UNKNOWN:pendingMessage,SUBSCRIPTION_ACTION_PENDING:pendingMessage,
+ ORDER_INVENTORY_REVIEW_REQUIRED:'An inventory issue was recorded for this order. Its outcome still needs confirmation. Contact support before trying again.',
+ ORDER_PARTIAL_BILLING_REVIEW_REQUIRED:'Some items may already have been billed. Contact support before placing another order.',
+ ORDER_NOT_PLACED_INVENTORY_CONFIRMED:'Support confirmed this order was not placed because a product was unavailable. Review your products before trying again.',
  LOOP_REJECTED:'We could not complete this change. Please check the details or contact support for help.',
  NO_CHANGE:'Your subscription already matches these details. No change is needed.',
  STALE_PREVIEW:'Your subscription details have changed. Refresh the page and review your update again.',

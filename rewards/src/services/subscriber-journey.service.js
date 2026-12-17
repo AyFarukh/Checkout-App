@@ -44,7 +44,10 @@ export function verifyJourneySignature(raw,header,keys){
 }
 const discountRows=s=>(s.discounts||[]).map(d=>d?.node||d).filter(Boolean);
 const discountCode=d=>String(d.code||d.discountCode||d.title||'').toUpperCase();
-export function rewardMatches(d,code,percent){return !!d&&discountCode(d)===code.toUpperCase()&&d.isActive===true&&!d.rejectionReason&&d.type==='PERCENTAGE'&&Number(d.value)===percent&&d.orderLimit===1&&d.usageCount===0;}
+export function rewardMatches(d,code,percent){
+ const value=d?.type==='PERCENTAGE'?Number(d.value):d?.type==='MANUAL'&&d.targetType==='LINE_ITEM'?Number(d.value?.percentage):NaN;
+ return !!d&&discountCode(d)===code.toUpperCase()&&d.isActive===true&&!d.rejectionReason&&value===percent&&d.orderLimit===1&&d.usageCount===0;
+}
 const subtotal=s=>Number(s.totalLineItemDiscountedPrice);
 export const rewardTitle=(program,subscriptionId,cycle,percent)=>`FTR Journey +${percent}% ${createHash('sha256').update(JSON.stringify([program,subscriptionId,cycle,percent])).digest('hex').slice(0,16)}`;
 const requestKey=(program,subscriptionId,cycle,milestone,operation)=>'journey_'+createHash('sha256').update(JSON.stringify([program,subscriptionId,cycle,milestone,operation])).digest('hex');
