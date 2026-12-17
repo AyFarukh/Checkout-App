@@ -51,7 +51,7 @@ export function prioritizeSubscriptions(subscriptions = []) {
   return [...subscriptions].sort((a, b) => rank(a?.status) - rank(b?.status));
 }
 
-export async function loopAdminRequest(pathname, { method = "GET", body, signal, testScope } = {}) {
+export async function loopAdminRequest(pathname, { method = "GET", body, signal, testScope, onAcknowledgement } = {}) {
   if (method !== "GET" && !subscriptionWriteAllowed(pathname,testScope)) {
     throw serviceError("Subscription changes are disabled for this scope",503);
   }
@@ -74,6 +74,7 @@ export async function loopAdminRequest(pathname, { method = "GET", body, signal,
     throw error;
   }
   if(!result || typeof result!=='object' || result.message && !('success' in result) && !('data' in result)) throw Object.assign(serviceError('Unexpected Loop response',502),{providerHttpStatus:response.status,providerFailureKind:'UNEXPECTED_RESPONSE'});
+  if(typeof onAcknowledgement==='function')await onAcknowledgement({httpStatus:response.status,success:result.success===true,receivedAt:new Date()});
   return result;
 }
 

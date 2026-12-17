@@ -1,3 +1,5 @@
+import {readInventoryEvidence,completeOrderContents} from './loop-inventory-events.service.js';
+import {subscriberJourneyService} from './subscriber-journey.service.js';
 import {subscriptionActionScope as scope} from './loop-action-access.service.js';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { ShopifyOfflineToken } from '../models/ShopifyOfflineToken.js';
@@ -37,10 +39,10 @@ function storedResult(attempt,replayed=false) {
   const addressResolved=attempt.status==='rejected'&&['INVALID_TEST_FIXTURE_RECONCILED','UNCHANGED_ADDRESS_RECONCILED'].includes(attempt.errorCode);
   return {ok:applied,applied,verified:applied,replayed,action:attempt.action,requestKey:attempt.requestKey,operationState:attempt.status,retrySafe:attempt.status==='rejected',
     ...(attempt.providerFailureKind?{providerHttpStatus:attempt.providerHttpStatus??null,providerFailureKind:attempt.providerFailureKind}:{}),
-    code:applied?'ACTION_APPLIED':attempt.status==='rejected'?(attempt.errorCode||'LOOP_REJECTED'):'ACTION_OUTCOME_UNKNOWN',
-    message:applied?'Your change was verified with Loop.':attempt.status==='rejected'&&attempt.errorCode==='DISCOUNT_TEST_DEFERRED'?'Discount test deferred by the operator after confirming Loop rejection and unchanged discounts. This test has not passed.':addressResolved?'Address test attempt resolved after operator confirmation and an unchanged-address read. No provider rejection or successful address change is claimed.':attempt.status==='rejected'&&attempt.errorCode==='NO_CHANGE'?'Billing and delivery already matched the requested frequency before this attempt and still match. No frequency change is claimed.':attempt.status==='rejected'?'The request was rejected. No verified change was applied.':'The outcome is not confirmed. Do not submit a new request; check this request again.'};
+    code:applied?'ACTION_APPLIED':attempt.status==='unknown'&&attempt.context?.inventoryEvidence?.reviewRequired?(attempt.context.inventoryEvidence.partial?'ORDER_PARTIAL_BILLING_REVIEW_REQUIRED':'ORDER_INVENTORY_REVIEW_REQUIRED'):attempt.status==='rejected'?(attempt.errorCode||'LOOP_REJECTED'):'ACTION_OUTCOME_UNKNOWN',
+    message:applied?'Your change was verified with Loop.':attempt.status==='rejected'&&attempt.errorCode==='ORDER_NOT_PLACED_INVENTORY_CONFIRMED'?'Support confirmed this order was not placed because a product was unavailable. Review your products before trying again.':attempt.status==='rejected'&&attempt.errorCode==='DISCOUNT_TEST_DEFERRED'?'Discount test deferred by the operator after confirming Loop rejection and unchanged discounts. This test has not passed.':addressResolved?'Address test attempt resolved after operator confirmation and an unchanged-address read. No provider rejection or successful address change is claimed.':attempt.status==='rejected'&&attempt.errorCode==='NO_CHANGE'?'Billing and delivery already matched the requested frequency before this attempt and still match. No frequency change is claimed.':attempt.status==='rejected'?'The request was rejected. No verified change was applied.':'The outcome is not confirmed. Do not submit a new request; check this request again.'};
 }
-export function createLoopActionService({installationExists=shop=>ShopifyOfflineToken.exists({shop,uninstalledAt:null,accessToken:{$type:"string",$ne:""}}),verificationDelayMs=300}={}) {
+export function createLoopActionService({inventoryReader=readInventoryEvidence,installationExists=shop=>ShopifyOfflineToken.exists({shop,uninstalledAt:null,accessToken:{$type:"string",$ne:""}}),verificationDelayMs=300}={}) {
   async function authorized(bound) {
     if(!await installationExists(bound.shop)) throw actionError('STORE_NOT_AUTHORIZED',403);
     const subscriptions=await getCustomerLoopSubscriptions(bound.customerId,{signal:AbortSignal.timeout(10000)});
@@ -58,12 +60,19 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
       const list=Array.isArray(result.data)?result.data:result.data?.orders;
       if(!Array.isArray(list)) throw actionError('INVALID_LOOP_ORDER_RESPONSE',502);
       // Bounded evidence only: if the relevant event is not present, verification stays unknown.
+      if(kind==='history'&&result.pageInfo?.hasNextPage===true)throw actionError('ORDER_HISTORY_INCOMPLETE',502);
       state[kind]=list;
+      if(action==='order-now'){
+        const scheduled=await loopAdminRequest(`subscription/${bound.subscriptionId}/order/schedule`);
+        const orders=Array.isArray(scheduled.data)?scheduled.data:scheduled.data?.orders;
+        if(!Array.isArray(orders))throw actionError('INVALID_LOOP_ORDER_RESPONSE',502);
+        state.schedule=orders;
+      }
     }
     return state;
   }
   async function find(bound) {
-    return LoopActionAttempt.findOne({shop:bound.shop,customerId:bound.customerId,requestKey:bound.requestKey});
+    return LoopActionAttempt.findOne({shop:bound.shop,customerId:bound.customerId,requestKey:bound.requestKey}).select('+context');
   }
   async function catalog(identity,body) {
     const bound=scope(identity,body?.subscriptionId);await authorized(bound);
@@ -89,6 +98,8 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
   async function preview(identity,body) {
     const bound=request(identity,body);await authorized(bound);
     await validateVariant(identity,bound);
+    if(bound.action==='skip')await subscriberJourneyService.view(identity,{subscriptionId:bound.subscriptionId});
+    if(bound.action==='order-now')await subscriberJourneyService.assertOrderReady(identity,bound.subscriptionId);
     const state=await read(bound,bound.action),plan=prepareAction(bound.action,bound.subscriptionId,bound.payload,state.subscription);
     if(bound.action==='skip')nextScheduledOrder(state.subscription,state.schedule);
     const expiresAt=Date.now()+300000;
@@ -120,7 +131,11 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
       const order=nextScheduledOrder(state.subscription,state.schedule);
       plan.scheduleId=String(order.id);
     }
-    if(bound.action==='order-now') plan.historyIds=state.history.map(o=>String(o.id));
+    if(bound.action==='order-now'){
+      plan.historyIds=state.history.map(o=>String(o.id));
+      const scheduled=nextScheduledOrder(state.subscription,state.schedule);
+      plan.scheduledOrder={id:String(scheduled.id),billingDate:scheduled.billingDate??scheduled.scheduledAt};
+    }
     const reservation=await reserveLoopAction({...bound,context:{before:state.subscription,plan}});
     if(!reservation.accepted) {
       if(reservation.code==='REQUEST_ALREADY_RESERVED') return storedResult(await find(bound),true);
@@ -128,9 +143,11 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
     }
     const attempt=await claimLoopAction(reservation.attempt._id);
     if(!attempt) throw actionError('ACTION_CLAIM_FAILED',409);
+    attempt.context={before:state.subscription,plan};
     // Recheck after acquiring the durable subscription lock: a parallel operation
     // might have completed between the first read and the reservation.
     try {
+      if(bound.action==='order-now')await subscriberJourneyService.assertOrderReady(identity,bound.subscriptionId);
       const fresh=await read(bound,bound.action);
       if(previewStateHash(fresh)!==token.state) {
         await finishLoopAction(attempt._id,'rejected','STALE_PREVIEW');
@@ -142,7 +159,9 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
     }
     try {
       dispatched=true;
-      await loopAdminRequest(plan.pathname,{...plan,testScope:bound});
+      await loopAdminRequest(plan.pathname,{...plan,testScope:bound,onAcknowledgement:async receipt=>{
+        await LoopActionAttempt.updateOne({_id:attempt._id,status:'in_flight'},{$set:{providerAcknowledgement:receipt}});
+      }});
     } catch(error) {
       const status=error.definiteRejection?'rejected':'unknown';
       // Only coarse, allowlisted diagnostics survive. Never store provider
@@ -153,16 +172,21 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
       const final=await finishLoopAction(attempt._id,status,status==='rejected'?'LOOP_REJECTED':'ACTION_OUTCOME_UNKNOWN');
       return storedResult(final||attempt);
     }
+    const inventory=bound.action==='order-now'?await inventoryCheck(attempt,bound):null;
     for(let i=0;i<3;i++) {
       if(i) await sleep(verificationDelayMs*i);
       try {
-        if(verifyAction(bound.action,bound.payload,state.subscription,await read(bound,bound.action),plan)) {
+        const after=await read(bound,bound.action);
+        const contents=bound.action!=='order-now'||process.env.LOOP_INVENTORY_EVENTS_ENABLED!=='true'||completeOrderContents(state.subscription,after.history,plan);
+        if(contents&&!inventory?.partial&&!inventory?.readUnavailable&&verifyAction(bound.action,bound.payload,state.subscription,after,plan)) {
+          if(bound.action==='skip')await subscriberJourneyService.recordVerifiedSkip(identity,bound.subscriptionId,plan.scheduleId);
           const final=await finishLoopAction(attempt._id,'applied');
           return storedResult(final||attempt);
         }
       } catch { /* A failed read cannot prove that a dispatched write failed. */ }
     }
     const final=await finishLoopAction(attempt._id,'unknown','ACTION_OUTCOME_UNKNOWN');
+    if(final&&inventory)final.context={inventoryEvidence:inventory};
     return storedResult(final||attempt);
     } catch(error) {
       if(!dispatched)error.dispatched=false;
@@ -184,11 +208,59 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
         const final=await finishLoopAction(attempt._id,'rejected','NO_CHANGE');
         return storedResult(final||attempt,true);
       }
-      if(verifyAction(attempt.action,attempt.payload,attempt.context.before,state,attempt.context.plan)) {
+      const inventory=attempt.action==='order-now'?await inventoryCheck(attempt,bound):null;
+      const contents=attempt.action!=='order-now'||process.env.LOOP_INVENTORY_EVENTS_ENABLED!=='true'||completeOrderContents(attempt.context.before,state.history,attempt.context.plan);
+      if(contents&&!inventory?.partial&&!inventory?.readUnavailable&&verifyAction(attempt.action,attempt.payload,attempt.context.before,state,attempt.context.plan)) {
+        if(attempt.action==='skip')await subscriberJourneyService.recordVerifiedSkip(identity,bound.subscriptionId,attempt.context.plan.scheduleId);
         const final=await finishLoopAction(attempt._id,'applied');return storedResult(final||attempt,true);
       }
     }
     return storedResult(attempt,true);
+  }
+  async function inventoryCheck(attempt,bound){
+    if(attempt.context?.inventoryEvidence?.partial)return attempt.context.inventoryEvidence;
+    if(process.env.LOOP_INVENTORY_EVENTS_ENABLED!=='true')return attempt.context?.inventoryEvidence?.partial?attempt.context.inventoryEvidence:null;
+    const now=new Date(),previous=attempt.context?.inventoryEvidence||null;
+    // Atomic per-attempt cooldown prevents simultaneous browser polls from scanning repeatedly.
+    const claimed=await LoopActionAttempt.updateOne({_id:attempt._id,status:{$in:['in_flight','unknown']},$or:[{'context.inventoryCheckedAt':{$exists:false}},{'context.inventoryCheckedAt':{$lte:new Date(now.getTime()-60000)}}]},{$set:{'context.inventoryCheckedAt':now}});
+    if(!claimed.modifiedCount)return attempt.context?.inventoryReadOk?previous:{readUnavailable:true};
+    try{
+      const evidence=await inventoryReader({...bound,startedAt:attempt.startedAt,completedAt:attempt.completedAt||now,scheduledOrder:attempt.context?.plan?.scheduledOrder,before:attempt.context?.before});
+      // Never resolve or unlock from an inventory event: repeated attempts and billing-date changes are not yet uniquely correlated by Loop.
+      await LoopActionAttempt.updateOne({_id:attempt._id,status:{$in:['in_flight','unknown']}},{$set:{'context.inventoryEvidence':evidence,'context.inventoryReadCode':null,'context.inventoryReadOk':true}});
+      attempt.context={...attempt.context,inventoryEvidence:evidence,inventoryReadOk:true};return evidence;
+    }catch(error){
+      const code=['INVENTORY_READ_BUSY','INVALID_INVENTORY_EVENT_RESPONSE','INVENTORY_EVENTS_INCOMPLETE'].includes(error.code)?error.code:'INVENTORY_READ_UNAVAILABLE';
+      await LoopActionAttempt.updateOne({_id:attempt._id},{$set:{'context.inventoryReadCode':code,'context.inventoryReadOk':false}});return previous||{readUnavailable:true};
+    }
+  }
+  // Operator-only recovery: no HTTP route calls this method and no Loop write is dispatched.
+  async function recoverInventoryOrder(identity,body){
+    if(process.env.LOOP_OPERATOR_RECOVERY_ENABLED!=='true')throw actionError('OPERATOR_RECOVERY_DISABLED',403);
+    const bound=scope(identity,body?.subscriptionId);
+    if(bound.subscriptionId!=='42347174')throw actionError('RECOVERY_SUBSCRIPTION_NOT_APPROVED',403);
+    if(!keyPattern.test(body?.requestKey||''))throw actionError('INVALID_REQUEST_KEY');
+    if(!['confirmWorkerStopped','confirmLoopNoOrder','confirmNoBillingAttempt','confirmNoQueuedOrder'].every(k=>body[k]===true))throw actionError('PROVIDER_CONFIRMATION_REQUIRED');
+    if(typeof body.operator!=='string'||!/^[a-zA-Z0-9_.@-]{3,100}$/.test(body.operator))throw actionError('OPERATOR_REQUIRED');
+    let evidence;try{evidence=new URL(body.evidenceUrl);}catch{throw actionError('PROVIDER_EVIDENCE_REQUIRED');}
+    if(evidence.protocol!=='https:'||evidence.username||evidence.password||evidence.search||evidence.hash||!['freetherootsworkspace.slack.com','help.loopwork.co'].includes(evidence.hostname))throw actionError('PROVIDER_EVIDENCE_REQUIRED');
+    await authorized(bound);
+    const attempt=await LoopActionAttempt.findOne({...bound,requestKey:body.requestKey}).select('+context');
+    if(attempt?.action!=='order-now')throw actionError('INVALID_RECOVERY_ACTION');
+    if(attempt.status==='rejected'&&attempt.errorCode==='ORDER_NOT_PLACED_INVENTORY_CONFIRMED')return storedResult(attempt,true);
+    if(attempt.status!=='unknown'||!attempt.completedAt||Date.now()-new Date(attempt.completedAt).getTime()<120000||attempt.verifiedAt)throw actionError('RECOVERY_NOT_READY',409);
+    if(attempt.context?.inventoryEvidence?.partial)throw actionError('PARTIAL_BILLING_REQUIRES_REVIEW',409);
+    const oldIds=attempt.context?.plan?.historyIds;
+    if(!Array.isArray(oldIds)||oldIds.some(v=>!/^\d+$/.test(String(v))))throw actionError('ORIGINAL_HISTORY_UNAVAILABLE');
+    const state=await read(bound,'order-now');
+    const currentIds=state.history.map(o=>String(o.id)).sort();
+    if(canonical([...new Set(oldIds.map(String))].sort())!==canonical([...new Set(currentIds)].sort()))throw actionError('ORDER_HISTORY_CHANGED',409);
+    if(state.subscription.nextBillingDateEpoch!==attempt.context.before?.nextBillingDateEpoch||state.subscription.billingAttemptSuccessCount!==attempt.context.before?.billingAttemptSuccessCount)throw actionError('SUBSCRIPTION_BILLING_CHANGED',409);
+    if((state.schedule||[]).some(o=>!['UNPROCESSED','SCHEDULED','SKIPPED'].includes(o.status)))throw actionError('PENDING_ORDER_REQUIRES_REVIEW',409);
+    const now=new Date(),resolution={kind:'provider_confirmed_inventory_failure',operator:body.operator,evidenceUrl:evidence.href,confirmedWorkerStopped:true,confirmedNoOrder:true,confirmedNoBillingAttempt:true,confirmedNoQueuedOrder:true,historyUnchangedAt:now,previousStatus:attempt.status,previousErrorCode:attempt.errorCode};
+    const final=await LoopActionAttempt.findOneAndUpdate({_id:attempt._id,status:'unknown',updatedAt:attempt.updatedAt,lockKey:`${bound.shop}:${bound.subscriptionId}`,verifiedAt:null},{$set:{status:'rejected',errorCode:'ORDER_NOT_PLACED_INVENTORY_CONFIRMED',completedAt:now,operatorResolution:resolution},$unset:{lockKey:1}},{new:true});
+    if(!final)throw actionError('RECOVERY_STATE_CHANGED',409);
+    return storedResult(final,true);
   }
   // Operator-only CLI recovery. No HTTP route exposes this method. It does not
   // infer a provider rejection: it records the operator's invalid-fixture
@@ -245,6 +317,6 @@ export function createLoopActionService({installationExists=shop=>ShopifyOffline
     const final=await LoopActionAttempt.findOneAndUpdate({_id:attempt._id,status:'unknown'},{$set:{status:'rejected',errorCode:'DISCOUNT_TEST_DEFERRED',completedAt:now,operatorResolution:{kind:'discount_test_deferred',confirmedWorkerStopped:true,confirmedLoopRejected:true,discountsUnchangedAt:now}},$unset:{lockKey:1}},{new:true});
     return storedResult(final||await LoopActionAttempt.findById(attempt._id),true);
   }
-  return {preview,execute,status,catalog,recoverInvalidAddressFixture,recoverUnchangedAddressFixture,deferDiscountTest};
+  return {preview,execute,status,catalog,recoverInventoryOrder,recoverInvalidAddressFixture,recoverUnchangedAddressFixture,deferDiscountTest};
 }
 export const loopActionService=createLoopActionService();
