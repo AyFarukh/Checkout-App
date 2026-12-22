@@ -44,6 +44,22 @@ This is the only mutating command in this runbook: it changes the Mongo request 
 
 If any of those checks fail, STOP. Later scheduled orders or independent changes may make the old attempt unsafe to resolve automatically. Collect targeted provider evidence and review a dedicated recovery; do not weaken the guards or clear the database. Subsequent fresh order attempts require a new review and explicit payment confirmation, with inventory fixed first.
 
+## Legacy request with confirmed inventory delays
+
+The December 22 operator read showed unchanged complete history and successful billing count, but a billing-date shift from 1796361012 (December 4) to 1798089012 (December 24). The operator supplied Loop UI screenshots showing four inventory delays and authorized product changes on the test subscription. Current products are Citrus Sunshine (variant 39387852046397, line 101645853) and Herb Garden (variant 14921940697133, line 108005146); both are shown out of stock. The earlier Ruby Grapefruit variant is no longer present. Do not mistake its reused line ID for the old product.
+
+The standard recovery still refuses a changed billing date. An explicit operator-reviewed exception is available ONLY for request `1f1bdd59-5d83-4ab5-8360-5022c7a13817` on subscription 42347174, with the original December 4 snapshot and scheduled Loop order 460284930. It requires `--confirm-inventory-delays`, an exact expected current billing epoch, scheduled order ID and full line-ID/variant/quantity snapshot. The current schedule must be UNPROCESSED at that exact epoch, journey automation must explicitly be false, and the usual provider confirmations, complete unchanged history, unchanged successful billing count, partial-billing exclusion and atomic ledger checks still apply.
+
+This exception records the reviewed before/current date and products in `operatorResolution.scheduleReview`; it never edits the original request context or sends a Loop mutation. It does not infer delay provenance from dates alone: the operator must review the external evidence and must ensure no worker or manual action is resubmitting this request. A later inventory delay or product change makes the supplied expected snapshot stale and the command refuses it.
+
+After stopping any actor working on this request and confirming the support evidence, use this command **only if the just-read snapshot still matches**:
+
+```bash
+LOOP_OPERATOR_RECOVERY_ENABLED=true node scripts/inspect-loop-inventory.js --subscription-id=42347174 --request-key=1f1bdd59-5d83-4ab5-8360-5022c7a13817 --resolve-confirmed-inventory-failure --operator=farukh.5937 --evidence-url=https://freetherootsworkspace.slack.com/archives/C0AV9QQ7EP6/p1797600708491079 --confirm-worker-stopped --confirm-loop-no-order --confirm-no-billing-attempt --confirm-no-queued-order --confirm-inventory-delays --expected-next-billing-date=1798089012 --expected-loop-order-id=460284930 --expected-line-items='[{"id":"101645853","variantShopifyId":"39387852046397","quantity":1},{"id":"108005146","variantShopifyId":"14921940697133","quantity":1}]'
+```
+
+Expected outcome: `ORDER_NOT_PLACED_INVENTORY_CONFIRMED`, applied false, verified false, retrySafe true. Replay of the old key remains that resolved failure. Do not place another order automatically. Once recovery is verified, select genuinely available replacement variants under the operator's existing test-subscription approval, preview each change, execute once and verify. Keep the current schedule and discounts unless separately approved. No live recovery or product change has yet been performed by the source update.
+
 ## Support confirmations received on December 22, 2026
 
 The operator supplied Loop's replies confirming that nothing is queued for the failed request; `preponeFutureOrder` preserves the Loop order ID while it may change `nextBillingDate`; unsuccessful place-order calls are separate attempts and emit `paymentFailed` or `outOfStock` according to the outcome; inventory actions are captured by the inventory API. Earlier replies identified variant 56487377174900 as unavailable and confirmed that no order or billing attempt was created.

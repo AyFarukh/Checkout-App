@@ -255,9 +255,30 @@ export function createLoopActionService({inventoryReader=readInventoryEvidence,i
     const state=await read(bound,'order-now');
     const currentIds=state.history.map(o=>String(o.id)).sort();
     if(canonical([...new Set(oldIds.map(String))].sort())!==canonical([...new Set(currentIds)].sort()))throw actionError('ORDER_HISTORY_CHANGED',409);
-    if(state.subscription.nextBillingDateEpoch!==attempt.context.before?.nextBillingDateEpoch||state.subscription.billingAttemptSuccessCount!==attempt.context.before?.billingAttemptSuccessCount)throw actionError('SUBSCRIPTION_BILLING_CHANGED',409);
+    if(state.subscription.billingAttemptSuccessCount!==attempt.context.before?.billingAttemptSuccessCount)throw actionError('SUBSCRIPTION_BILLING_CHANGED',409);
+    let scheduleReview;
+    if(state.subscription.nextBillingDateEpoch!==attempt.context.before?.nextBillingDateEpoch){
+      // Explicit recovery for the legacy November 20 test request only. Keep
+      // the original snapshot immutable; a changed date is never auto-approved.
+      if(body.confirmInventoryDelays!==true)throw actionError('SUBSCRIPTION_BILLING_CHANGED',409);
+      if(body.requestKey!=='1f1bdd59-5d83-4ab5-8360-5022c7a13817'||attempt.context.before?.nextBillingDateEpoch!==1796361012)throw actionError('DELAY_RECOVERY_NOT_APPROVED',409);
+      if(process.env.LOOP_JOURNEY_AUTOMATION_ENABLED!=='false')throw actionError('RECOVERY_AUTOMATION_MUST_BE_DISABLED',409);
+      const expected=body.expectedNextBillingDateEpoch;
+      if(!Number.isSafeInteger(expected)||expected<=attempt.context.before.nextBillingDateEpoch||state.subscription.nextBillingDateEpoch!==expected)throw actionError('RECOVERY_SCHEDULE_CHANGED',409);
+      const scheduled=(state.schedule||[]).find(o=>String(o.id)===body.expectedScheduledOrderId);
+      if(!scheduled||String(scheduled.id)!=='460284930'||scheduled.status!=='UNPROCESSED'||new Date(scheduled.billingDate).getTime()!==expected*1000)throw actionError('RECOVERY_SCHEDULE_CHANGED',409);
+      const snapshot=lines=>{
+        if(!Array.isArray(lines)||!lines.length)return null;
+        const result=lines.map(l=>({id:String(l.id),variantShopifyId:String(l.variantShopifyId),quantity:l.quantity}));
+        if(result.some(l=>!/^\d+$/.test(l.id)||!/^\d+$/.test(l.variantShopifyId)||!Number.isSafeInteger(l.quantity)||l.quantity<1)||new Set(result.map(l=>l.id)).size!==result.length)return null;
+        return result.sort((a,b)=>a.id.localeCompare(b.id));
+      };
+      const currentLines=snapshot(state.subscription.lineItems||state.subscription.lines),expectedLines=snapshot(body.expectedLineItems);
+      if(!currentLines||!expectedLines||canonical(currentLines)!==canonical(expectedLines))throw actionError('RECOVERY_PRODUCTS_CHANGED',409);
+      scheduleReview={reason:'operator_confirmed_inventory_delays',previousNextBillingDateEpoch:attempt.context.before.nextBillingDateEpoch,currentNextBillingDateEpoch:expected,scheduledOrderId:String(scheduled.id),lineItems:currentLines};
+    }
     if((state.schedule||[]).some(o=>!['UNPROCESSED','SCHEDULED','SKIPPED'].includes(o.status)))throw actionError('PENDING_ORDER_REQUIRES_REVIEW',409);
-    const now=new Date(),resolution={kind:'provider_confirmed_inventory_failure',operator:body.operator,evidenceUrl:evidence.href,confirmedWorkerStopped:true,confirmedNoOrder:true,confirmedNoBillingAttempt:true,confirmedNoQueuedOrder:true,historyUnchangedAt:now,previousStatus:attempt.status,previousErrorCode:attempt.errorCode};
+    const now=new Date(),resolution={kind:'provider_confirmed_inventory_failure',operator:body.operator,evidenceUrl:evidence.href,confirmedWorkerStopped:true,confirmedNoOrder:true,confirmedNoBillingAttempt:true,confirmedNoQueuedOrder:true,historyUnchangedAt:now,previousStatus:attempt.status,previousErrorCode:attempt.errorCode,...(scheduleReview?{scheduleReview}:{})};
     const final=await LoopActionAttempt.findOneAndUpdate({_id:attempt._id,status:'unknown',updatedAt:attempt.updatedAt,lockKey:`${bound.shop}:${bound.subscriptionId}`,verifiedAt:null},{$set:{status:'rejected',errorCode:'ORDER_NOT_PLACED_INVENTORY_CONFIRMED',completedAt:now,operatorResolution:resolution},$unset:{lockKey:1}},{new:true});
     if(!final)throw actionError('RECOVERY_STATE_CHANGED',409);
     return storedResult(final,true);

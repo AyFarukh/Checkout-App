@@ -31,3 +31,57 @@ test('switching off event scans does not discard known partial billing evidence'
 test('paid history without inventory events still needs every billed line, then verifies without another write',async()=>{process.env.LOOP_INVENTORY_EVENTS_ENABLED='true';const row=await unknown();await LoopActionAttempt.updateOne({_id:row._id},{$set:{'context.before.lineItems':[{variantShopifyId:202,quantity:1}]}});provider.history=[{id:99,shopifyId:100,status:'PROCESSED',financialStatus:'paid',lines:[{variantShopifyId:202,quantity:0}]}];assert.equal((await service.status(identity,body())).applied,false);provider.history[0].lines[0].quantity=1;assert.equal((await service.status(identity,body())).applied,true);assert.equal(provider.writes.length,0);});
 
 test('a missing later inventory event never erases recorded partial billing',async()=>{process.env.LOOP_INVENTORY_EVENTS_ENABLED='true';const row=await unknown();await LoopActionAttempt.updateOne({_id:row._id},{$set:{'context.inventoryEvidence':{reviewRequired:true,partial:true},'context.inventoryCheckedAt':new Date(0)}});provider.inventoryEvents=[];provider.history=[{id:99,shopifyId:100,status:'PROCESSED',financialStatus:'paid'}];assert.equal((await service.status(identity,body())).code,'ORDER_PARTIAL_BILLING_REVIEW_REQUIRED');assert.equal(provider.inventoryReads.length,0);assert.ok((await LoopActionAttempt.findById(row._id)).lockKey);});
+
+const legacyKey='1f1bdd59-5d83-4ab5-8360-5022c7a13817';
+const approvedLines=[{id:101645853,variantShopifyId:39387852046397,quantity:1},{id:108005146,variantShopifyId:14921940697133,quantity:1}];
+async function delayedUnknown(){
+ const row=await unknown();
+ await LoopActionAttempt.updateOne({_id:row._id},{$set:{requestKey:legacyKey,requestHash:actionRequestHash({...identity,...body(),requestKey:legacyKey}),'context.before.nextBillingDateEpoch':1796361012}});
+ provider.subscription.nextBillingDateEpoch=1798089012;
+ provider.subscription.lineItems=structuredClone(approvedLines);
+ provider.schedule=[{id:460284930,status:'UNPROCESSED',billingDate:'2026-12-24T05:10:12.000Z'}];
+ process.env.LOOP_OPERATOR_RECOVERY_ENABLED='true';process.env.LOOP_JOURNEY_AUTOMATION_ENABLED='false';
+ return row;
+}
+const delayedRecovery=()=>({...recovery(),requestKey:legacyKey,confirmInventoryDelays:true,expectedNextBillingDateEpoch:1798089012,expectedScheduledOrderId:'460284930',expectedLineItems:structuredClone(approvedLines)});
+for(const kind of ['confirmation','wrong-request','original-date','automation-on','automation-unset','date-mismatch','order-mismatch','scheduled-date','products-changed','products-missing','new-order','billing-count','partial','processing','history-truncated','no-queue-confirmation'])test(`legacy delayed recovery refuses ${kind}`,async()=>{
+ const row=await delayedUnknown(),b=delayedRecovery();
+ if(kind==='confirmation')b.confirmInventoryDelays=false;
+ if(kind==='wrong-request'){b.requestKey=key;await LoopActionAttempt.updateOne({_id:row._id},{$set:{requestKey:key}});}
+ if(kind==='original-date')await LoopActionAttempt.updateOne({_id:row._id},{$set:{'context.before.nextBillingDateEpoch':1796361013}});
+ if(kind==='automation-on')process.env.LOOP_JOURNEY_AUTOMATION_ENABLED='true';
+ if(kind==='automation-unset')delete process.env.LOOP_JOURNEY_AUTOMATION_ENABLED;
+ if(kind==='date-mismatch')provider.subscription.nextBillingDateEpoch++;
+ if(kind==='order-mismatch')b.expectedScheduledOrderId='460284931';
+ if(kind==='scheduled-date')provider.schedule[0].billingDate='2026-12-25T05:10:12.000Z';
+ if(kind==='products-changed')provider.subscription.lineItems[1].variantShopifyId++;
+ if(kind==='products-missing')delete b.expectedLineItems;
+ if(kind==='new-order')provider.history=[{id:99,status:'PROCESSED',financialStatus:'paid',shopifyId:100}];
+ if(kind==='billing-count')provider.subscription.billingAttemptSuccessCount=1;
+ if(kind==='partial')await LoopActionAttempt.updateOne({_id:row._id},{$set:{'context.inventoryEvidence':{partial:true}}});
+ if(kind==='processing')provider.schedule[0].status='PROCESSING';
+ if(kind==='history-truncated')provider.historyTruncated=true;
+ if(kind==='no-queue-confirmation')b.confirmNoQueuedOrder=false;
+ await assert.rejects(service.recoverInventoryOrder(identity,b));
+ assert.ok((await LoopActionAttempt.findById(row._id)).lockKey);assert.equal(provider.writes.length,0);
+ delete process.env.LOOP_JOURNEY_AUTOMATION_ENABLED;
+});
+test('legacy delay recovery retains the original snapshot, audits the reviewed schedule and never changes Loop',async()=>{
+ const row=await delayedUnknown(),b=delayedRecovery();
+ const original=await LoopActionAttempt.findById(row._id).select('+context'),before=structuredClone(original.context);
+ const results=await Promise.allSettled([service.recoverInventoryOrder(identity,b),service.recoverInventoryOrder(identity,b)]);
+ assert.ok(results.some(r=>r.status==='fulfilled'));
+ const saved=await LoopActionAttempt.findById(row._id).select('+context +operatorResolution');
+ assert.equal(saved.status,'rejected');assert.equal(saved.lockKey,undefined);assert.equal(saved.verifiedAt,null);
+ assert.deepEqual(saved.context,before);
+ assert.equal(saved.operatorResolution.scheduleReview.previousNextBillingDateEpoch,1796361012);
+ assert.equal(saved.operatorResolution.scheduleReview.currentNextBillingDateEpoch,1798089012);
+ assert.equal(saved.operatorResolution.scheduleReview.scheduledOrderId,'460284930');
+ assert.deepEqual(saved.operatorResolution.scheduleReview.lineItems,approvedLines.map(l=>({...l,id:String(l.id),variantShopifyId:String(l.variantShopifyId)})));
+ const replay=await service.execute(identity,{...body(),requestKey:legacyKey});
+ assert.equal(replay.code,'ORDER_NOT_PLACED_INVENTORY_CONFIRMED');assert.equal(replay.applied,false);assert.equal(replay.retrySafe,true);
+ assert.equal((await service.recoverInventoryOrder(identity,b)).code,replay.code);
+ assert.equal(provider.subscription.nextBillingDateEpoch,1798089012);assert.deepEqual(provider.subscription.lineItems,approvedLines);
+ assert.equal(provider.writes.length,0);assert.equal(await LoopActionAttempt.countDocuments(),1);
+ delete process.env.LOOP_JOURNEY_AUTOMATION_ENABLED;
+});

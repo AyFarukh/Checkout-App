@@ -24,7 +24,7 @@ try{
  if(!owned.some(s=>String(s.id)===subscriptionId))throw Object.assign(new Error(),{code:'SUBSCRIPTION_NOT_OWNED'});
  const current=attempt;
  if(args.includes('--resolve-confirmed-inventory-failure')){
-  const result=await loopActionService.recoverInventoryOrder(identity,{subscriptionId,requestKey,operator:option('--operator'),evidenceUrl:option('--evidence-url'),confirmWorkerStopped:args.includes('--confirm-worker-stopped'),confirmLoopNoOrder:args.includes('--confirm-loop-no-order'),confirmNoBillingAttempt:args.includes('--confirm-no-billing-attempt'),confirmNoQueuedOrder:args.includes('--confirm-no-queued-order')});
+  const result=await loopActionService.recoverInventoryOrder(identity,{subscriptionId,requestKey,operator:option('--operator'),evidenceUrl:option('--evidence-url'),confirmWorkerStopped:args.includes('--confirm-worker-stopped'),confirmLoopNoOrder:args.includes('--confirm-loop-no-order'),confirmNoBillingAttempt:args.includes('--confirm-no-billing-attempt'),confirmNoQueuedOrder:args.includes('--confirm-no-queued-order'),confirmInventoryDelays:args.includes('--confirm-inventory-delays'),expectedNextBillingDateEpoch:Number(option('--expected-next-billing-date')),expectedScheduledOrderId:option('--expected-loop-order-id'),expectedLineItems:option('--expected-line-items')?JSON.parse(option('--expected-line-items')):undefined});
   console.log(JSON.stringify(result,null,2));
  }else{
   const evidence=await readInventoryEvidence({shop,subscriptionId,startedAt:current.startedAt,completedAt:current.completedAt,scheduledOrder:current.context?.plan?.scheduledOrder,before:current.context?.before});
