@@ -44,18 +44,36 @@ This is the only mutating command in this runbook: it changes the Mongo request 
 
 If any of those checks fail, STOP. Later scheduled orders or independent changes may make the old attempt unsafe to resolve automatically. Collect targeted provider evidence and review a dedicated recovery; do not weaken the guards or clear the database. Subsequent fresh order attempts require a new review and explicit payment confirmation, with inventory fixed first.
 
-## One consolidated message for Loop
+## Support confirmations received on December 22, 2026
 
-Thanks for confirming that variant 56487377174900 prevented order creation and that no billing attempt was created. To finish this integration without repeated follow-ups, could you confirm the following together?
+The operator supplied Loop's replies confirming that nothing is queued for the failed request; `preponeFutureOrder` preserves the Loop order ID while it may change `nextBillingDate`; unsuccessful place-order calls are separate attempts and emit `paymentFailed` or `outOfStock` according to the outcome; inventory actions are captured by the inventory API. Earlier replies identified variant 56487377174900 as unavailable and confirmed that no order or billing attempt was created.
 
-1. For the November 20, 2026 request around 11:29:59–11:30:05 UTC on Loop subscription 42347174, please confirm there is no queued order or automatic retry remaining, and share its inventoryAction entry (Loop order ID, billingDate, action and unavailable line IDs).
-2. With `preponeFutureOrder: true`, do the Loop order ID or billingDate change between the scheduled order and the resulting inventory event? Which values should we compare?
-3. When several attempts target the same Loop order, does the inventory endpoint return multiple rows, overwrite a previous row, or retain a creation/update time? How can the latest attempt be distinguished without a unique event ID?
-4. Does inventoryAction cover every inventory-blocked Place Order call, including failures before a billing attempt exists? What are its visibility delay and retention period? Are partial-billing responses named PARTIAL_BILLED or PARTIALLY_BILLED (the documentation currently uses both)?
-5. Is there a supported current-inventory/preflight API using the same location and inventory rules as subscription billing? What response should our portal show when a request is acknowledged but inventory prevents order creation?
-6. For the journey rewards, please confirm that contract-bound manual percentage discounts can add 10% on journey order 2 and 20% on journey order 5 on top of the existing subscription benefit for one order only, and expose MANUAL / value.percentage, orderLimit, usageCount and isActive in the subscription response. Please flag any combination or expiry limitations.
+These are support statements supplied by the operator, not fresh production observations. Preserve the actual support permalink in the recovery audit. No recovery has been performed. A stable order ID still cannot identify one attempt among multiple calls. Do not assume `order.billingDate` is unchanged merely because the Loop order ID is stable, or replace exact date matching with an order-ID-only match.
+
+Loop also suggested Flows for rewards, but did not confirm the full five-order specification. The custom reward implementation remains disabled pending real acceptance. Do not enable both a native Flow and the custom reward worker for the same cohort.
+
+## Remaining consolidated questions for Loop
+
+Thanks, this clarifies the failed request. For point 5, yes: we mean a read-only inventory check **before** calling Place Order, using the same inventory locations and fulfillment rules as API billing. Is this supported, and which endpoint should we use?
+
+Please also send these details together:
+
+1. Sanitized signed `outOfStock` and `paymentFailed` webhook examples, signature verification instructions, and the available order/attempt references. How can repeated attempts against the same Loop order be distinguished?
+2. One real inventoryAction entry for this failed request. Please confirm how `order.billingDate` maps before and after `preponeFutureOrder`, event visibility delay and retention, and whether partial billing uses PARTIAL_BILLED or PARTIALLY_BILLED.
+3. The Flow configuration for an additional 10% on order 2 and 20% on order 5, each for that order only, carrying over historical paid orders, resetting unfinished progress on a skip and permanently ending after order 5. Please confirm stacking with the existing subscription discount and removal/expiry after the rewarded order. No gifts or retroactive rewards are required.
 
 We will retain pending-operation locks for ambiguous and partially billed outcomes and will not automatically repeat a payment request.
+
+## Ordered acceptance and release steps
+
+1. Keep journey automation and inventory diagnostics disabled until their real acceptance checks pass. Keep the existing display allowlist restricted to subscription 42347174.
+2. Review backend PR #23 and theme PR #11 together. Deploy the backend code to the existing Fly app and copy the companion theme assets to an unpublished review theme. A Shopify extension deployment does not deploy the Fly backend. Do not publish the theme as part of preview testing.
+3. Run the read-only inventory inspection above against the existing production database. Obtain fresh complete order history, current schedule and the support evidence permalink. Scheduled orders may have changed since November 20; the recovery command deliberately refuses changed state.
+4. After the facts and worker state are verified, run the audited recovery command. Check the original request key again: it must show the confirmed failure, never ACTION_APPLIED. If recovery refuses, keep the lock and investigate the changed state; do not bypass it.
+5. With merchant approval, remove or replace the unavailable one-time item. Do not change subscription contents or submit a new immediate order as an automatic recovery step.
+6. Use the authorized test subscription for real acceptance: inventory-event mapping, signed callback authentication, skip reset, carried-over history, one-order reward stacking and expiry, terminal completion and pending/partial outcome handling. Use a test order with a nonzero merchandise subtotal to verify the additional discount; the current 100% test benefit cannot demonstrate stacking. Any immediate order requires explicit payment confirmation.
+7. Choose one reward execution owner. If native Flows meet all rules, first plan the handoff and disable the custom reward writer. Otherwise retain the custom implementation and complete its acceptance gates. Never run both writers for the same subscription.
+8. After acceptance, review the existing-subscriber cohort, enable the approved automation gates, monitor the worker before scheduled billing, and publish the approved theme. The portal readiness guard does not intercept Loop's own scheduled billing.
 
 ## Tests and rollout limits
 
@@ -69,4 +87,4 @@ MONGOMS_VERSION=7.0.24 npm run test:subscriptions:all
 
 Tests cover foreign events, changed dates/IDs, missing data, throttling, pagination, partial billing, concurrent/replayed recovery, rejection of unsafe recovery, customer status messages, reloads, and manual-discount response shapes. These use disposable Mongo and fixture HTTP, not real Loop mutations.
 
-Remaining live acceptance: inspect the historical event, verify date/order mapping and repeated attempts with Loop, resolve the original record using confirmed evidence, fix the test product with merchant approval, and test discount stacking/expiry and signed skip callbacks. Do not report production completion until those checks pass. Do not merge, deploy, enable reward automation or place another live order under this source-only change.
+Source preparation and automated validation do not complete live acceptance. The ordered steps above remain pending until their actual results are recorded. This documentation update does not merge, deploy, recover a request, enable automation or place a live order.
