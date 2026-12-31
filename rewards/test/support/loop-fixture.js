@@ -5,7 +5,7 @@ export function baseSubscription() {
 }
 export const actionCases=[['skip',{}],['reschedule',{date:new Date(Date.now()+20*86400000).toISOString().slice(0,10)}],['delay',{days:7}],['order-now',{preponeFutureOrder:true}],['frequency',{interval:'WEEK',intervalCount:2}],['pause',{confirmPause:true}],['cancel',{confirmCancellation:true}],['edit-products',{lineId:'7',quantity:2}],['edit-address',{...baseSubscription().shippingAddress,address1:'2 Test Road'}],['discount',{value:'TEST10'}],['order-note',{value:'Leave at the door'}]];
 export async function startLoopFixture() {
- const fixture={reset(){this.subscription=baseSubscription();this.writes=[];this.history=[];this.schedule=[{id:1,status:'UNPROCESSED',billingDate:new Date(this.subscription.nextBillingDateEpoch*1000).toISOString()}];this.journeyManualResponse=false;this.inventoryEvents=[];this.inventoryReads=[];this.inventoryPageInfo={hasNextPage:false,nextCursor:null};this.journeyDiscounts=false;this.historyTruncated=false;this.journeyWrongLimit=false;this.journeyNoPriceChange=false;this.owned=true;this.noStateChange=false;this.businessFailure=false;this.ambiguousFailure=false;this.writeDelay=0;this.omitSkipped=false;}};
+ const fixture={reset(){this.subscription=baseSubscription();this.writes=[];this.history=[];this.schedule=[{id:1,status:'UNPROCESSED',billingDate:new Date(this.subscription.nextBillingDateEpoch*1000).toISOString()}];this.journeyManualResponse=false;this.inventoryEvents=[];this.inventoryReads=[];this.inventoryPageInfo={hasNextPage:false,nextCursor:null};this.journeyDiscounts=false;this.historyTruncated=false;this.journeyWrongLimit=false;this.journeyNoPriceChange=false;this.owned=true;this.noStateChange=false;this.businessFailure=false;this.businessFailureCode=null;this.ambiguousFailure=false;this.writeDelay=0;this.omitSkipped=false;}};
  fixture.reset();
  const server=http.createServer(async(req,res)=>{
   if(req.headers['x-loop-token']!=='fixture-only'){res.writeHead(401);return res.end('{"success":false}');}
@@ -43,7 +43,7 @@ export async function startLoopFixture() {
    }
    if(fixture.ambiguousFailure){res.writeHead(500);return res.end('{"success":false}');}
   }
-  res.setHeader('Content-Type','application/json');res.end(JSON.stringify({success:req.method==='GET'||!fixture.businessFailure,data:data??null,...(path.endsWith('/inventoryAction')?{pageInfo:fixture.inventoryPageInfo}:{}),...(path.endsWith('/order/history')&&fixture.historyTruncated?{pageInfo:{hasNextPage:true}}:{})}));
+  res.setHeader('Content-Type','application/json');res.end(JSON.stringify({success:req.method==='GET'||!fixture.businessFailure,data:data??null,...(fixture.businessFailure&&req.method!=='GET'?{code:fixture.businessFailureCode,message:'PRIVATE customer@example.com provider detail'}:{}),...(path.endsWith('/inventoryAction')?{pageInfo:fixture.inventoryPageInfo}:{}),...(path.endsWith('/order/history')&&fixture.historyTruncated?{pageInfo:{hasNextPage:true}}:{})}));
  });
  await new Promise(r=>server.listen(0,'127.0.0.1',r));fixture.url=`http://127.0.0.1:${server.address().port}/admin/2026-04`;
  fixture.close=()=>new Promise(r=>server.close(r));return fixture;

@@ -51,6 +51,8 @@ export function rewardMatches(d,code,percent){
 const subtotal=s=>Number(s.totalLineItemDiscountedPrice);
 export const rewardTitle=(program,subscriptionId,cycle,percent)=>`FTR Journey +${percent}% ${createHash('sha256').update(JSON.stringify([program,subscriptionId,cycle,percent])).digest('hex').slice(0,16)}`;
 const requestKey=(program,subscriptionId,cycle,milestone,operation)=>'journey_'+createHash('sha256').update(JSON.stringify([program,subscriptionId,cycle,milestone,operation])).digest('hex');
+const retryKey=root=>'journey_retry_'+createHash('sha256').update(root).digest('hex');
+const rewardReceiptQuery=(identity,root)=>({shop:identity.shop,customerId:identity.customerId,action:'journey-add',status:'applied',$or:[{requestKey:root},{'context.journeyRootRequestKey':root}]});
 export function createSubscriberJourneyService({installationExists=shop=>ShopifyOfflineToken.exists({shop,uninstalledAt:null,accessToken:{$type:'string',$ne:''}}),provider=loopAdminRequest,subscriptions=getCustomerLoopSubscriptions,now=()=>new Date()}={}){
  async function authorized(identity,subscriptionId){
   if(!identity||!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(identity.shop)||!id(identity.customerId))throw error('SIGN_IN_REQUIRED',401);
@@ -89,7 +91,7 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   const row=await enrollment(identity,subscriptionId,s),p=await state(row);
   // Display never dispatches or reserves a provider write.
   const code=rewardTitle(config.program,subscriptionId,p.cycle,p.rewardPercent);
-  const verified=!!await LoopActionAttempt.exists({shop:identity.shop,customerId:identity.customerId,requestKey:requestKey(config.program,subscriptionId,p.cycle,p.nextOrder||5,'add_'+code),status:'applied'});
+  const verified=!!await LoopActionAttempt.exists(rewardReceiptQuery(identity,requestKey(config.program,subscriptionId,p.cycle,p.nextOrder||5,'add_'+code)));
   return {ok:true,journey:publicState(s,p,config,verified,code)};
  }
  async function enroll(identity,subscriptionId,{apply=false}={}){
@@ -101,7 +103,13 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
  async function operation(row,kind,code,percent,p,s,{operatorTest}={}){
   const identity={shop:row.shop,customerId:row.customerId},bound=subscriptionActionScope(identity,row.subscriptionId);
   if(kind==='add'&&(!Number.isFinite(subtotal(s))||subtotal(s)<=0))throw error('JOURNEY_NO_DISCOUNTABLE_BALANCE');
-  const key=requestKey(row.program,row.subscriptionId,p.cycle,p.nextOrder||5,kind+'_'+code);
+  const root=requestKey(row.program,row.subscriptionId,p.cycle,p.nextOrder||5,kind+'_'+code);
+  const retry=operatorTest?.retryRejectedRequestKey;
+  if(retry){
+   const rejected=await LoopActionAttempt.findOne({shop:row.shop,customerId:row.customerId,subscriptionId:row.subscriptionId,action:'journey-add',requestKey:root,status:'rejected',errorCode:'LOOP_REJECTED',verifiedAt:null}).select('+payload');
+   if(kind!=='add'||retry!==root||!rejected||rejected.lockKey||rejected.payload?.code!==code||rejected.payload?.percent!==percent)throw error('JOURNEY_TEST_RETRY_DENIED');
+  }
+  const key=retry?retryKey(root):root;
   const matches=after=>kind==='remove'?!discountRows(after).some(d=>discountCode(d)===code.toUpperCase()):discountRows(after).some(d=>rewardMatches(d,code,percent))&&Number.isFinite(subtotal(s))&&Number.isFinite(subtotal(after))&&Math.abs(subtotal(after)-Math.round(subtotal(s)*(1-percent/100)*100)/100)<=0.011;
   const prior=await LoopActionAttempt.findOne({shop:row.shop,customerId:row.customerId,requestKey:key}).select('+context');
   if(prior){
@@ -114,7 +122,7 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
    }
    throw error('JOURNEY_OUTCOME_UNKNOWN');
   }
-  const reservation=await reserveLoopAction({...bound,action:'journey-'+kind,requestKey:key,payload:{code,percent},context:{before:{totalLineItemDiscountedPrice:s.totalLineItemDiscountedPrice},program:row.program,...(operatorTest?{operatorTest:{operator:operatorTest.operator,expectedSubtotal:operatorTest.expectedSubtotal}}:{})}});
+  const reservation=await reserveLoopAction({...bound,action:'journey-'+kind,requestKey:key,payload:{code,percent},context:{before:{totalLineItemDiscountedPrice:s.totalLineItemDiscountedPrice},program:row.program,...(operatorTest?{operatorTest:{operator:operatorTest.operator,expectedSubtotal:operatorTest.expectedSubtotal},...(retry?{journeyRootRequestKey:root,retryOfRequestKey:root}:{})}:{})}});
   if(!reservation.accepted)throw error(reservation.code);
   const attempt=await claimLoopAction(reservation.attempt._id);if(!attempt)throw error('ACTION_CLAIM_FAILED');
   // Re-authorize within the shared subscription write lock and compare eligibility again.
@@ -125,7 +133,13 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   if(kind==='remove'&&(!target||!target.shopifyId)){await finishLoopAction(attempt._id,'rejected','JOURNEY_DISCOUNT_ID_MISSING');throw error('JOURNEY_DISCOUNT_ID_MISSING');}
   const pathname=`subscription/${row.subscriptionId}/discount`+(kind==='remove'?'/'+encodeURIComponent(String(target.shopifyId)):'');
   try{await provider(pathname,{method:kind==='remove'?'DELETE':'POST',...(kind==='add'?{body:{manualDiscount:{title:code,type:'PERCENTAGE',value:percent,orderLimit:1,lineIds:null}}}:{}),testScope:bound});}
-  catch(e){await finishLoopAction(attempt._id,e.definiteRejection?'rejected':'unknown',e.definiteRejection?'LOOP_REJECTED':'JOURNEY_OUTCOME_UNKNOWN');throw error('JOURNEY_OUTCOME_UNKNOWN');}
+  catch(e){
+   const diagnostics={httpStatus:Number.isInteger(e.providerHttpStatus)?e.providerHttpStatus:null,failureKind:['HTTP_ERROR','BUSINESS_REJECTION','UNEXPECTED_RESPONSE','TRANSPORT_OR_PRE_DISPATCH'].includes(e.providerFailureKind)?e.providerFailureKind:null,code:typeof e.providerCode==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(e.providerCode)?e.providerCode:null};
+   await LoopActionAttempt.updateOne({_id:attempt._id},{$set:{providerHttpStatus:diagnostics.httpStatus,providerFailureKind:diagnostics.failureKind,'context.providerFailure':diagnostics}});
+   const rejected=e.definiteRejection===true;
+   await finishLoopAction(attempt._id,rejected?'rejected':'unknown',rejected?'LOOP_REJECTED':'JOURNEY_OUTCOME_UNKNOWN');
+   throw Object.assign(error(rejected?'LOOP_REJECTED':'JOURNEY_OUTCOME_UNKNOWN'),{providerDiagnostics:diagnostics});
+  }
   try{const {data:after}=await provider(`subscription/${row.subscriptionId}`);if(matches(after)){await finishLoopAction(attempt._id,'applied');return 'applied';}}catch{}
   await finishLoopAction(attempt._id,'unknown','JOURNEY_OUTCOME_UNKNOWN');throw error('JOURNEY_OUTCOME_UNKNOWN');
  }
@@ -142,6 +156,7 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   if(!operatorTestAllowed(subscriptionId,options))throw error('JOURNEY_OPERATOR_TEST_DENIED');
   const {apply=false,expectedSubtotal,expectedCompletedOrders,expectedPercent,confirmOneOrder=false}=options;
   if(![[1,10],[4,20]].some(([n,percent])=>n===expectedCompletedOrders&&percent===expectedPercent))throw error('JOURNEY_TEST_EXPECTATIONS_INVALID');
+  if(options.retryRejectedRequestKey!==undefined&&!/^journey_[a-f0-9]{64}$/.test(options.retryRejectedRequestKey))throw error('JOURNEY_TEST_RETRY_DENIED');
   if(apply&&confirmOneOrder!==true)throw error('JOURNEY_TEST_CONFIRMATION_REQUIRED');
   const row=await SubscriberJourney.findOne({shop:identity.shop,customerId:identity.customerId,subscriptionId,program:journeyConfig().program});
   if(!row||row.issue)throw error('JOURNEY_TEST_ENROLLMENT_REVIEW_REQUIRED');
@@ -149,7 +164,13 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
    const s=await authorized(identity,subscriptionId),p=await state(row);
    if(s.status!=='ACTIVE'||p.finished||p.completed!==expectedCompletedOrders||p.rewardPercent!==expectedPercent)throw error('JOURNEY_TEST_PROGRESS_CHANGED');
    const code=rewardTitle(row.program,subscriptionId,p.cycle,p.rewardPercent);
-   const key=requestKey(row.program,subscriptionId,p.cycle,p.nextOrder,'add_'+code);
+   const root=requestKey(row.program,subscriptionId,p.cycle,p.nextOrder,'add_'+code);
+   const retry=options.retryRejectedRequestKey;
+   if(retry){
+    const rejected=await LoopActionAttempt.findOne({shop:row.shop,customerId:row.customerId,subscriptionId,action:'journey-add',requestKey:root,status:'rejected',errorCode:'LOOP_REJECTED',verifiedAt:null}).select('+payload');
+    if(retry!==root||!rejected||rejected.lockKey||rejected.payload?.code!==code||rejected.payload?.percent!==expectedPercent)throw error('JOURNEY_TEST_RETRY_DENIED');
+   }
+   const key=retry?retryKey(root):root;
    const prior=await LoopActionAttempt.findOne({shop:row.shop,customerId:row.customerId,requestKey:key}).select('+context');
    const expectedAfter=Math.round(expectedSubtotal*(1-expectedPercent/100)*100)/100;
    const verified=prior?.status==='applied'&&discountRows(s).some(d=>rewardMatches(d,code,expectedPercent))&&Math.abs(subtotal(s)-expectedAfter)<0.001;
@@ -230,7 +251,7 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   const managed=await managedTitles(row);
   if(discountRows(s).some(d=>managed.map(c=>c.toUpperCase()).includes(discountCode(d))&&discountCode(d)!==wanted?.toUpperCase()&&d.isActive!==false))throw error('JOURNEY_REWARD_PENDING',409);
   if(wanted){const key=requestKey(config.program,subscriptionId,p.cycle,p.nextOrder,'add_'+wanted);
-   const verified=await LoopActionAttempt.exists({shop:identity.shop,customerId:identity.customerId,requestKey:key,status:'applied'});
+   const verified=await LoopActionAttempt.exists(rewardReceiptQuery(identity,key));
    if(!verified||!discountRows(s).some(d=>rewardMatches(d,wanted,p.rewardPercent)))throw error('JOURNEY_REWARD_PENDING',409);
   }
  }

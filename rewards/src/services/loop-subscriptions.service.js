@@ -70,6 +70,8 @@ export async function loopAdminRequest(pathname, { method = "GET", body, signal,
     error.code='LOOP_REJECTED';
     error.providerHttpStatus=response.status;
     error.providerFailureKind=response.ok?'BUSINESS_REJECTION':'HTTP_ERROR';
+    // Keep only a bounded machine code, never provider messages or raw bodies.
+    error.providerCode=typeof result?.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(result.code)?result.code:null;
     error.definiteRejection=(response.ok && result?.success===false)||[400,401,403,404,422].includes(response.status);
     throw error;
   }

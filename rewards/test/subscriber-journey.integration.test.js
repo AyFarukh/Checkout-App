@@ -143,3 +143,41 @@ for(const scenario of ['quantity','multiple','malformed','conflicting_aliases','
  if(scenario==='missing')delete provider.subscription.lines;
  await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),apply:true,confirmOneOrder:true}),e=>e.code==='JOURNEY_TEST_PRODUCTS_CHANGED');assert.equal(provider.writes.length,0);
 });
+
+async function rejectOperatorReward(){
+ await setupOperatorTest();provider.businessFailure=true;provider.businessFailureCode='DISCOUNT_VALIDATION_FAILED';
+ await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),apply:true,confirmOneOrder:true}),e=>e.code==='LOOP_REJECTED'&&e.providerDiagnostics.code==='DISCOUNT_VALIDATION_FAILED');
+ provider.businessFailure=false;return LoopActionAttempt.findOne({action:'journey-add'}).select('+payload +context');
+}
+test('definite provider rejection is reported accurately with safe diagnostics and no discount',async()=>{
+ const rejected=await rejectOperatorReward();assert.equal(rejected.status,'rejected');assert.equal(rejected.errorCode,'LOOP_REJECTED');assert.equal(rejected.lockKey,undefined);assert.equal(rejected.providerHttpStatus,200);
+ assert.equal(rejected.context.providerFailure.code,'DISCOUNT_VALIDATION_FAILED');assert.doesNotMatch(JSON.stringify(rejected.context),/PRIVATE|customer@example/);assert.equal(provider.subscription.totalLineItemDiscountedPrice,0.95);
+});
+test('explicit retry of confirmed rejection retains original row, creates one linked receipt and unlocks reward',async()=>{
+ const rejected=await rejectOperatorReward(),originalHash=rejected.requestHash;
+ const options={...operatorOptions(),retryRejectedRequestKey:rejected.requestKey};
+ assert.equal((await service.prepareTestReward(identity,id,options)).dryRun,true);assert.equal(provider.writes.length,1);
+ const result=await service.prepareTestReward(identity,id,{...options,apply:true,confirmOneOrder:true});assert.equal(result.verified,true);assert.equal(provider.writes.length,2);
+ const original=await LoopActionAttempt.findById(rejected._id);assert.equal(original.status,'rejected');assert.equal(original.requestHash,originalHash);
+ const retry=await LoopActionAttempt.findOne({'context.journeyRootRequestKey':rejected.requestKey}).select('+context');assert.equal(retry.status,'applied');assert.equal(retry.context.retryOfRequestKey,rejected.requestKey);
+ assert.equal((await service.view(identity,{subscriptionId:id})).journey.nextReward.applied,true);await service.assertOrderReady(identity,id);
+ assert.equal((await service.prepareTestReward(identity,id,{...options,apply:true,confirmOneOrder:true})).replayed,true);assert.equal(provider.writes.length,2);assert.equal(await LoopActionAttempt.countDocuments(),2);
+});
+for(const status of ['unknown','in_flight','reserved','applied'])test(`operator retry refuses ${status} parent`,async()=>{
+ const rejected=await rejectOperatorReward();await LoopActionAttempt.updateOne({_id:rejected._id},{$set:{status}});
+ await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),retryRejectedRequestKey:rejected.requestKey,apply:true,confirmOneOrder:true}),e=>e.code==='JOURNEY_TEST_RETRY_DENIED');assert.equal(provider.writes.length,1);
+});
+test('wrong rejection key and active extra discounts cannot authorize retry',async()=>{
+ const rejected=await rejectOperatorReward();await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),retryRejectedRequestKey:'journey_'+'f'.repeat(64),apply:true,confirmOneOrder:true}));
+ provider.subscription.discounts.push({title:'unrelated20',targetType:'LINE_ITEM',isActive:true});await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),retryRejectedRequestKey:rejected.requestKey,apply:true,confirmOneOrder:true}));assert.equal(provider.writes.length,1);
+});
+test('rejected retry stays blocked and never creates an unbounded retry chain',async()=>{
+ const rejected=await rejectOperatorReward();provider.businessFailure=true;
+ const options={...operatorOptions(),retryRejectedRequestKey:rejected.requestKey,apply:true,confirmOneOrder:true};
+ await assert.rejects(service.prepareTestReward(identity,id,options),e=>e.code==='LOOP_REJECTED');await assert.rejects(service.prepareTestReward(identity,id,options),e=>e.code==='JOURNEY_TEST_EXISTING_ATTEMPT_REVIEW_REQUIRED');assert.equal(provider.writes.length,2);
+});
+test('ambiguous retry is resolved only by reads with original rejection preserved',async()=>{
+ const rejected=await rejectOperatorReward();provider.ambiguousFailure=true;
+ const options={...operatorOptions(),retryRejectedRequestKey:rejected.requestKey,apply:true,confirmOneOrder:true};await assert.rejects(service.prepareTestReward(identity,id,options),e=>e.code==='JOURNEY_OUTCOME_UNKNOWN');provider.ambiguousFailure=false;
+ assert.equal((await service.prepareTestReward(identity,id,options)).verified,true);assert.equal(provider.writes.length,2);assert.equal((await LoopActionAttempt.findById(rejected._id)).status,'rejected');
+});

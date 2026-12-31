@@ -68,6 +68,14 @@ After reviewing the preview, append `--apply --confirm-one-order` to that same c
 
 Confirm the API reports the exact 20% line-item reward, one-order limit, unused active status and expected $0.76 merchandise subtotal before an explicitly authorized order. Inspect shipping and final charges separately. This test does not establish automatic reward preparation, signed processed/skip handling or discount expiry after billing. Keep those live checks pending and keep automation disabled.
 
+### Definite rejection during an operator test
+
+A definite provider rejection returns `LOOP_REJECTED` and retains the rejected receipt. Safe diagnostics retain HTTP status, failure category and a bounded uppercase provider machine code; provider messages, response bodies and credentials are never logged or persisted by this path.
+
+After inspecting the rejected receipt and confirming the unchanged baseline, the operator may append `--retry-rejected-request-key=<original journey key>` to the preview command. This only accepts the exact current milestone's original `journey-add` receipt with status `rejected`, error `LOOP_REJECTED`, no verification timestamp and no retained lock. The same rollout, product, subtotal, ownership and automation-off checks still apply. To dispatch the reviewed retry, also use `--apply --confirm-one-order`.
+
+The retry has one deterministic linked request key. The original rejection is never deleted, reset or overwritten. Verified retry receipts are recognized by the dashboard. An unknown retry is read back without another provider write; another rejected retry requires investigation and cannot create a chain of new attempts. Never use this option for an unknown, pending or successful original request.
+
 ## Error recovery and rollback
 
 - Set `LOOP_JOURNEY_AUTOMATION_ENABLED=false` to stop new program writes. Setting `LOOP_JOURNEY_ENABLED=false` also hides the card, enrollment and webhook processing. These switches do not remove previously applied rewards. Retain one-cycle limits and inspect affected subscriptions with Loop before changing discounts.
