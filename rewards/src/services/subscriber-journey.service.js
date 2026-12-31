@@ -98,7 +98,7 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   const row=await enrollment(identity,subscriptionId,s,{persist:apply}),p=await state(row);
   return {subscriptionId,eligible:true,persisted:apply,completed:p.completed,finished:p.finished,nextRewardPercent:p.rewardPercent};
  }
- async function operation(row,kind,code,percent,p,s){
+ async function operation(row,kind,code,percent,p,s,{operatorTest}={}){
   const identity={shop:row.shop,customerId:row.customerId},bound=subscriptionActionScope(identity,row.subscriptionId);
   if(kind==='add'&&(!Number.isFinite(subtotal(s))||subtotal(s)<=0))throw error('JOURNEY_NO_DISCOUNTABLE_BALANCE');
   const key=requestKey(row.program,row.subscriptionId,p.cycle,p.nextOrder||5,kind+'_'+code);
@@ -114,11 +114,11 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
    }
    throw error('JOURNEY_OUTCOME_UNKNOWN');
   }
-  const reservation=await reserveLoopAction({...bound,action:'journey-'+kind,requestKey:key,payload:{code,percent},context:{before:{totalLineItemDiscountedPrice:s.totalLineItemDiscountedPrice},program:row.program}});
+  const reservation=await reserveLoopAction({...bound,action:'journey-'+kind,requestKey:key,payload:{code,percent},context:{before:{totalLineItemDiscountedPrice:s.totalLineItemDiscountedPrice},program:row.program,...(operatorTest?{operatorTest:{operator:operatorTest.operator,expectedSubtotal:operatorTest.expectedSubtotal}}:{})}});
   if(!reservation.accepted)throw error(reservation.code);
   const attempt=await claimLoopAction(reservation.attempt._id);if(!attempt)throw error('ACTION_CLAIM_FAILED');
   // Re-authorize within the shared subscription write lock and compare eligibility again.
-  let fresh;try{fresh=await authorized(identity,row.subscriptionId);const current=await state(row);if(fresh.status!=='ACTIVE'||current.cycle!==p.cycle||current.completed!==p.completed||!journeyConfig().automation||!loopMutationsEnabled()||!journeySubscriptionAllowed(row.subscriptionId))throw error('JOURNEY_STATE_CHANGED');
+  let fresh;try{fresh=await authorized(identity,row.subscriptionId);const current=await state(row);if(fresh.status!=='ACTIVE'||current.cycle!==p.cycle||current.completed!==p.completed||!(operatorTest?operatorTestAllowed(row.subscriptionId,operatorTest):journeyConfig().automation)||!loopMutationsEnabled()||!journeySubscriptionAllowed(row.subscriptionId))throw error('JOURNEY_STATE_CHANGED');
    if(JSON.stringify(discountRows(fresh))!==JSON.stringify(discountRows(s))||subtotal(fresh)!==subtotal(s))throw error('JOURNEY_STATE_CHANGED');
   }catch(e){await finishLoopAction(attempt._id,'rejected',e.code||'JOURNEY_STATE_CHANGED');throw e;}
   const target=discountRows(fresh).find(d=>discountCode(d)===code.toUpperCase());
@@ -128,6 +128,51 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   catch(e){await finishLoopAction(attempt._id,e.definiteRejection?'rejected':'unknown',e.definiteRejection?'LOOP_REJECTED':'JOURNEY_OUTCOME_UNKNOWN');throw error('JOURNEY_OUTCOME_UNKNOWN');}
   try{const {data:after}=await provider(`subscription/${row.subscriptionId}`);if(matches(after)){await finishLoopAction(attempt._id,'applied');return 'applied';}}catch{}
   await finishLoopAction(attempt._id,'unknown','JOURNEY_OUTCOME_UNKNOWN');throw error('JOURNEY_OUTCOME_UNKNOWN');
+ }
+ function operatorTestAllowed(subscriptionId,options){
+  const config=journeyConfig();
+  return !!options&&process.env.LOOP_JOURNEY_OPERATOR_TEST_ENABLED==='true'&&
+   process.env.LOOP_JOURNEY_AUTOMATION_ENABLED==='false'&&config.enabled&&!config.all&&
+   config.program==='ftr-first-five-v1'&&config.allowedIds.length===1&&
+   config.allowedIds[0]==='42347174'&&subscriptionId==='42347174'&&
+   typeof options.operator==='string'&&/^[a-zA-Z0-9_.@-]{3,100}$/.test(options.operator)&&
+   Number.isFinite(options.expectedSubtotal)&&options.expectedSubtotal>0&&options.expectedSubtotal<=2;
+ }
+ async function prepareTestReward(identity,subscriptionId,options={}){
+  if(!operatorTestAllowed(subscriptionId,options))throw error('JOURNEY_OPERATOR_TEST_DENIED');
+  const {apply=false,expectedSubtotal,expectedCompletedOrders,expectedPercent,confirmOneOrder=false}=options;
+  if(![[1,10],[4,20]].some(([n,percent])=>n===expectedCompletedOrders&&percent===expectedPercent))throw error('JOURNEY_TEST_EXPECTATIONS_INVALID');
+  if(apply&&confirmOneOrder!==true)throw error('JOURNEY_TEST_CONFIRMATION_REQUIRED');
+  const row=await SubscriberJourney.findOne({shop:identity.shop,customerId:identity.customerId,subscriptionId,program:journeyConfig().program});
+  if(!row||row.issue)throw error('JOURNEY_TEST_ENROLLMENT_REVIEW_REQUIRED');
+  const run=async()=>{
+   const s=await authorized(identity,subscriptionId),p=await state(row);
+   if(s.status!=='ACTIVE'||p.finished||p.completed!==expectedCompletedOrders||p.rewardPercent!==expectedPercent)throw error('JOURNEY_TEST_PROGRESS_CHANGED');
+   const code=rewardTitle(row.program,subscriptionId,p.cycle,p.rewardPercent);
+   const key=requestKey(row.program,subscriptionId,p.cycle,p.nextOrder,'add_'+code);
+   const prior=await LoopActionAttempt.findOne({shop:row.shop,customerId:row.customerId,requestKey:key}).select('+context');
+   const expectedAfter=Math.round(expectedSubtotal*(1-expectedPercent/100)*100)/100;
+   const verified=prior?.status==='applied'&&discountRows(s).some(d=>rewardMatches(d,code,expectedPercent))&&Math.abs(subtotal(s)-expectedAfter)<0.001;
+   if(verified)return {ok:true,applied:true,verified:true,replayed:true,subscriptionId,percent:expectedPercent,subtotal:subtotal(s)};
+   if(prior&&prior.status!=='unknown')throw error('JOURNEY_TEST_EXISTING_ATTEMPT_REVIEW_REQUIRED');
+   if(prior&&Number(prior.context?.before?.totalLineItemDiscountedPrice)!==expectedSubtotal)throw error('JOURNEY_TEST_BASELINE_CHANGED');
+   const lines=(s.lineItems||[]).map(line=>line.node||line);
+   if(lines.length!==1||Number(lines[0]?.quantity)!==1)throw error('JOURNEY_TEST_PRODUCTS_CHANGED');
+   if(!prior&&Math.abs(subtotal(s)-expectedSubtotal)>0.001)throw error('JOURNEY_TEST_BASELINE_CHANGED');
+   // The test starts from the existing selling-plan benefit and shipping only.
+   if(discountRows(s).some(d=>d.isActive!==false&&d.targetType!=='SHIPPING_LINE'&&!(prior&&discountCode(d)===code.toUpperCase())))throw error('JOURNEY_TEST_OTHER_DISCOUNTS_PRESENT');
+   if(!apply)return {ok:true,dryRun:true,subscriptionId,completedOrders:p.completed,percent:expectedPercent,subtotal:subtotal(s),expectedSubtotalAfter:expectedAfter};
+   if(!loopMutationsEnabled())throw error('JOURNEY_TEST_MUTATIONS_DISABLED');
+   await operation(row,'add',code,expectedPercent,p,s,{operatorTest:options});
+   const {data:after}=await provider(`subscription/${subscriptionId}`);
+   if(!discountRows(after).some(d=>rewardMatches(d,code,expectedPercent))||Math.abs(subtotal(after)-expectedAfter)>0.001)throw error('JOURNEY_TEST_READBACK_REVIEW_REQUIRED');
+   return {ok:true,applied:true,verified:true,subscriptionId,percent:expectedPercent,subtotal:subtotal(after)};
+  };
+  if(!apply)return run();
+  const leaseToken=randomUUID();
+  const locked=await SubscriberJourney.findOneAndUpdate({_id:row._id,$or:[{leaseUntil:{$lt:now()}},{leaseUntil:{$exists:false}}]},{$set:{leaseToken,leaseUntil:new Date(now().getTime()+120000)}},{new:true});
+  if(!locked)throw error('JOURNEY_TEST_BUSY');
+  try{return await run();}finally{await SubscriberJourney.updateOne({_id:row._id,leaseToken},{$unset:{leaseToken:1,leaseUntil:1}});}
  }
  async function managedTitles(row){const attempts=await LoopActionAttempt.find({shop:row.shop,subscriptionId:row.subscriptionId,action:'journey-add','context.program':row.program,status:'applied'}).select('+payload');return [...new Set(attempts.map(a=>a.payload.code))];}
  async function reconcile(row){
@@ -189,6 +234,6 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
   if(expectedOrderId&&!paidOrders(await history(subscriptionId)).some(o=>String(o.id)===expectedOrderId))throw error('JOURNEY_HISTORY_INCOMPLETE');
   await enroll({shop,customerId:String(s.customer.shopifyId)},subscriptionId,{apply:true});
  }
- return {view,enroll,reconcile,processBatch,authorized,recordVerifiedSkip,assertOrderReady,enrollFromEvent};
+ return {view,enroll,reconcile,processBatch,authorized,recordVerifiedSkip,assertOrderReady,enrollFromEvent,prepareTestReward};
 }
 export const subscriberJourneyService=createSubscriberJourneyService();

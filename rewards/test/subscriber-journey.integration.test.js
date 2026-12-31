@@ -75,3 +75,53 @@ test('topic headers and incomplete snapshots cannot infer a subscription or a sk
  for(const payload of [{id,status:'ACTIVE'},{...snapshot(),billingPolicy:[]},{...snapshot(),lineItems:null},{...snapshot(),subscriptionId:id},{...snapshot(),status:'SKIPPED'}])assert.equal((await sendSnapshot(payload,'other')).status,202);
  assert.equal(await SubscriberJourney.countDocuments(),0);assert.equal(await JourneySkip.countDocuments(),0);assert.equal(provider.writes.length,0);
 });
+
+const operatorOptions=()=>({operator:'farukh.test',expectedSubtotal:0.95,expectedCompletedOrders:4,expectedPercent:20});
+async function setupOperatorTest(n=4){
+ provider.subscription.totalLineItemDiscountedPrice=0.95;provider.journeyManualResponse=true;
+ provider.subscription.discounts=[{title:'Free shipping',targetType:'SHIPPING_LINE',type:'MANUAL',isActive:true,value:{percentage:100},orderLimit:10,usageCount:4}];
+ provider.history=Array.from({length:n},(_,i)=>paid(i+1));await enroll();
+ process.env.LOOP_JOURNEY_AUTOMATION_ENABLED='false';process.env.LOOP_JOURNEY_OPERATOR_TEST_ENABLED='true';
+ delete process.env.LOOP_JOURNEY_MANUAL_DISCOUNTS_VERIFIED;delete process.env.LOOP_JOURNEY_WEBHOOK_VERIFIED;
+}
+for(const [n,percent,after] of [[1,10,0.86],[4,20,0.76]])test(`operator prepares ${percent}% with automation off, dry run and replay`,async()=>{
+ await setupOperatorTest(n);const options={...operatorOptions(),expectedCompletedOrders:n,expectedPercent:percent};
+ const preview=await service.prepareTestReward(identity,id,options);assert.equal(preview.dryRun,true);assert.equal(preview.expectedSubtotalAfter,after);assert.equal(provider.writes.length,0);assert.equal(await LoopActionAttempt.countDocuments(),0);
+ const result=await service.prepareTestReward(identity,id,{...options,apply:true,confirmOneOrder:true});assert.equal(result.verified,true);assert.equal(result.subtotal,after);assert.equal(provider.writes.length,1);assert.equal(provider.subscription.discounts[0].title,'Free shipping');
+ const replay=await service.prepareTestReward(identity,id,{...options,apply:true,confirmOneOrder:true});assert.equal(replay.replayed,true);assert.equal(provider.writes.length,1);
+ const attempt=await LoopActionAttempt.findOne({action:'journey-add'}).select('+context');assert.equal(attempt.context.operatorTest.operator,'farukh.test');assert.equal(attempt.status,'applied');assert.equal((await service.view(identity,{subscriptionId:id})).journey.nextReward.applied,true);await service.assertOrderReady(identity,id);
+ assert.equal((await service.processBatch()).disabled,true);assert.equal(process.env.LOOP_JOURNEY_AUTOMATION_ENABLED,'false');
+});
+for(const [flag,value] of [['LOOP_JOURNEY_OPERATOR_TEST_ENABLED','false'],['LOOP_JOURNEY_AUTOMATION_ENABLED','true'],['LOOP_JOURNEY_AUTOMATION_ENABLED',undefined],['LOOP_JOURNEY_ALLOWED_SUBSCRIPTION_IDS','all'],['LOOP_JOURNEY_ALLOWED_SUBSCRIPTION_IDS','42347174,123'],['LOOP_JOURNEY_PROGRAM','other']])test(`operator rejects gate ${flag}=${value}`,async()=>{
+ await setupOperatorTest();if(value===undefined)delete process.env[flag];else process.env[flag]=value;
+ try{await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),apply:true,confirmOneOrder:true}));assert.equal(provider.writes.length,0);}finally{if(flag==='LOOP_JOURNEY_PROGRAM')delete process.env[flag];}
+});
+test('operator rejects unconfirmed writes, other IDs, foreign ownership and wrong progress',async()=>{
+ await setupOperatorTest();await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),apply:true}));await assert.rejects(service.prepareTestReward(identity,'123',operatorOptions()));
+ provider.owned=false;await assert.rejects(service.prepareTestReward(identity,id,operatorOptions()));provider.owned=true;
+ await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),expectedCompletedOrders:1,expectedPercent:10}));assert.equal(provider.writes.length,0);
+});
+for(const scenario of ['price','multiple_lines','quantity','extra_discount','zero_price','over_budget'])test(`operator rejects changed setup ${scenario}`,async()=>{
+ await setupOperatorTest();let options=operatorOptions();
+ if(scenario==='price')provider.subscription.totalLineItemDiscountedPrice=0.96;
+ if(scenario==='multiple_lines')provider.subscription.lineItems.push({id:8,quantity:1});
+ if(scenario==='quantity')provider.subscription.lineItems[0].quantity=2;
+ if(scenario==='extra_discount')provider.subscription.discounts.push({title:'MANUAL',targetType:'LINE_ITEM',isActive:true});
+ if(scenario==='zero_price')options.expectedSubtotal=0;
+ if(scenario==='over_budget')options.expectedSubtotal=2.01;
+ await assert.rejects(service.prepareTestReward(identity,id,{...options,apply:true,confirmOneOrder:true}));assert.equal(provider.writes.length,0);
+});
+test('operator resolves ambiguity by reads without repeating provider mutation',async()=>{
+ await setupOperatorTest();provider.ambiguousFailure=true;const options={...operatorOptions(),apply:true,confirmOneOrder:true};
+ await assert.rejects(service.prepareTestReward(identity,id,options));assert.equal(provider.writes.length,1);provider.ambiguousFailure=false;
+ const result=await service.prepareTestReward(identity,id,options);assert.equal(result.verified,true);assert.equal(provider.writes.length,1);
+});
+test('concurrent operator requests cannot prepare reward twice',async()=>{
+ await setupOperatorTest();const options={...operatorOptions(),apply:true,confirmOneOrder:true};
+ const results=await Promise.allSettled([service.prepareTestReward(identity,id,options),service.prepareTestReward(identity,id,options)]);
+ assert.ok(results.some(r=>r.status==='fulfilled'));assert.equal(provider.writes.length,1);assert.equal(await LoopActionAttempt.countDocuments(),1);
+});
+test('operator rejects invalid one-order readback and retains unknown lock',async()=>{
+ await setupOperatorTest();provider.journeyWrongLimit=true;const options={...operatorOptions(),apply:true,confirmOneOrder:true};
+ await assert.rejects(service.prepareTestReward(identity,id,options));await assert.rejects(service.prepareTestReward(identity,id,options));assert.equal(provider.writes.length,1);assert.equal((await LoopActionAttempt.findOne()).status,'unknown');
+});

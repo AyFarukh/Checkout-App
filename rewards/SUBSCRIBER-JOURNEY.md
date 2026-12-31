@@ -54,6 +54,20 @@ node scripts/subscriber-journey.js --inspect
 
 A batch processes up to 20 enrolled subscriptions, in oldest-checked order. The command returns a nonzero exit status if disabled or a reconciliation fails. Inspection is limited to 1,000 records; use database tooling for larger cohorts. All provider mutations are protected by the existing durable subscription lock, shared with customer actions. The worker records the program/cycle/milestone/operation key; timeouts never trigger a fresh-key retry.
 
+## Isolated operator reward acceptance test
+
+Use `scripts/prepare-journey-test-reward.js` to test the real reward API without enabling the background worker or asserting uncompleted live verification checks. This CLI has no HTTP route and never places an order. It only supports subscription 42347174, the default program and an allowlist containing that subscription alone. Automation must be explicitly false. It requires existing reviewed enrollment, one item with quantity one, an expected positive subtotal no greater than $2, and the actual order-2/10% or order-5/20% milestone. Active extra merchandise discounts are rejected; shipping benefits are preserved.
+
+Run the preview first from `/app` in the deployed Fly console:
+
+```bash
+LOOP_JOURNEY_OPERATOR_TEST_ENABLED=true node scripts/prepare-journey-test-reward.js --subscription-id=42347174 --operator=farukh.5937 --expected-subtotal=0.95 --expected-completed-orders=4 --expected-percent=20
+```
+
+After reviewing the preview, append `--apply --confirm-one-order` to that same command to prepare the one-cycle reward. The test flag is scoped to the command process; do not add it as a permanent Fly secret. This uses the regular deterministic program title, durable action ledger and shared subscription lock. The operator is recorded in the private action context. A verified repeat reads the existing result, and an uncertain result is checked by readback without resubmission. Never generate a new program/key or delete a receipt to retry a failure.
+
+Confirm the API reports the exact 20% line-item reward, one-order limit, unused active status and expected $0.76 merchandise subtotal before an explicitly authorized order. Inspect shipping and final charges separately. This test does not establish automatic reward preparation, signed processed/skip handling or discount expiry after billing. Keep those live checks pending and keep automation disabled.
+
 ## Error recovery and rollback
 
 - Set `LOOP_JOURNEY_AUTOMATION_ENABLED=false` to stop new program writes. Setting `LOOP_JOURNEY_ENABLED=false` also hides the card, enrollment and webhook processing. These switches do not remove previously applied rewards. Retain one-cycle limits and inspect affected subscriptions with Loop before changing discounts.
