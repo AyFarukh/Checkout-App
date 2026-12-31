@@ -2,14 +2,23 @@ import {Router} from 'express';
 import {JourneySkip,SubscriberJourney} from '../models/SubscriberJourney.js';
 import {verifyJourneySignature,journeyConfig,subscriberJourneyService,journeySubscriptionAllowed} from '../services/subscriber-journey.service.js';
 // Mounted with express.raw BEFORE the application's JSON parser.
-export function createJourneyWebhookRouter(service=subscriberJourneyService){const router=Router();router.post('/',async(req,res)=>{
+export function createJourneyWebhookRouter(service=subscriberJourneyService,{log=entry=>console.info(JSON.stringify(entry))}={}){const router=Router();router.post('/',async(req,res)=>{
  res.set('Cache-Control','no-store');
+ // Log only bounded, allowlisted metadata. Never include bodies, headers or errors.
+ const receipt={event:'loop_journey_webhook',signatureVerified:false,storeVerified:false};
+ res.once('finish',()=>{try{log({...receipt,httpStatus:res.statusCode});}catch{/* Logging must not change webhook processing. */}});
  if(!journeyConfig().enabled)return res.sendStatus(503);
  const keys=(process.env.LOOP_JOURNEY_WEBHOOK_SECRETS||'').split(',').filter(Boolean);
  if(!verifyJourneySignature(req.body,req.get('X-Loop-Webhook-Signature'),keys))return res.sendStatus(401);
+ receipt.signatureVerified=true;
  try{
   const body=JSON.parse(req.body.toString('utf8')),p=body.payload,shop=body.metaData?.myshopifyDomain;
   if(shop!==(process.env.LOOP_ADMIN_SHOP||process.env.LOOP_TEST_SHOP))return res.sendStatus(403);
+  receipt.storeVerified=true;
+  const entity=body.metaData?.entity;
+  if(['subscription','order'].includes(entity))receipt.entity=entity;
+  const candidate=String(entity==='subscription'?p?.id:p?.subscriptionId);
+  if(/^[1-9]\d{0,29}$/.test(candidate)&&journeySubscriptionAllowed(candidate))receipt.subscriptionId=candidate;
   // Derive event type from the signed body. Delivery headers are not signed.
   if(body.metaData?.entity==='subscription'&&p?.status==='ACTIVE'&&/^[1-9]\d*$/.test(String(p.id))){await service.enrollFromEvent(shop,String(p.id));return res.sendStatus(200);}
   if(body.metaData?.entity==='order'&&p?.status==='PROCESSED'&&/^[1-9]\d*$/.test(String(p.subscriptionId))&&/^[1-9]\d*$/.test(String(p.id))){await service.enrollFromEvent(shop,String(p.subscriptionId),String(p.id));return res.sendStatus(200);}
