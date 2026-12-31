@@ -16,6 +16,22 @@ export function createJourneyWebhookRouter(service=subscriberJourneyService,{log
   if(shop!==(process.env.LOOP_ADMIN_SHOP||process.env.LOOP_TEST_SHOP))return res.sendStatus(403);
   receipt.storeVerified=true;
   const entity=body.metaData?.entity;
+  // Structural diagnostics only: no raw entity/status values or payload keys.
+  receipt.shape={
+   entityPresent:entity!==undefined&&entity!==null,
+   entityRecognized:['subscription','order'].includes(entity),
+   entityRecognizedIgnoringCase:typeof entity==='string'&&['subscription','order'].includes(entity.toLowerCase()),
+   payloadKind:Array.isArray(p)?'array':p===null?'null':typeof p,
+   payloadIdPresent:p?.id!==undefined,
+   payloadSubscriptionIdPresent:p?.subscriptionId!==undefined,
+   payloadActive:p?.status==='ACTIVE',
+   payloadProcessed:p?.status==='PROCESSED',
+   payloadSkipped:p?.status==='SKIPPED',
+   payloadHasLineItems:Array.isArray(p?.lineItems),
+   payloadHasBillingPolicy:!!p?.billingPolicy&&typeof p.billingPolicy==='object',
+   rootIdPresent:body.id!==undefined,
+   rootActive:body.status==='ACTIVE'
+  };
   if(['subscription','order'].includes(entity))receipt.entity=entity;
   const candidate=String(entity==='subscription'?p?.id:p?.subscriptionId);
   if(/^[1-9]\d{0,29}$/.test(candidate)&&journeySubscriptionAllowed(candidate))receipt.subscriptionId=candidate;
