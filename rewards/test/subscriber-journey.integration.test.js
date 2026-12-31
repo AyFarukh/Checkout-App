@@ -125,3 +125,21 @@ test('operator rejects invalid one-order readback and retains unknown lock',asyn
  await setupOperatorTest();provider.journeyWrongLimit=true;const options={...operatorOptions(),apply:true,confirmOneOrder:true};
  await assert.rejects(service.prepareTestReward(identity,id,options));await assert.rejects(service.prepareTestReward(identity,id,options));assert.equal(provider.writes.length,1);assert.equal((await LoopActionAttempt.findOne()).status,'unknown');
 });
+
+test('operator accepts live Admin lines array for dry run, apply and replay',async()=>{
+ await setupOperatorTest();provider.subscription.lines=[{id:101645853,variantShopifyId:58084601561460,quantity:1}];delete provider.subscription.lineItems;
+ const options={...operatorOptions(),apply:true,confirmOneOrder:true};
+ assert.equal((await service.prepareTestReward(identity,id,operatorOptions())).expectedSubtotalAfter,0.76);
+ assert.equal(provider.writes.length,0);assert.equal((await service.prepareTestReward(identity,id,options)).verified,true);
+ assert.equal((await service.prepareTestReward(identity,id,options)).replayed,true);assert.equal(provider.writes.length,1);
+});
+for(const scenario of ['quantity','multiple','malformed','conflicting_aliases','missing'])test(`Admin lines validation rejects ${scenario}`,async()=>{
+ await setupOperatorTest();provider.subscription.lines=[{id:7,quantity:1}];
+ if(scenario!=='conflicting_aliases')delete provider.subscription.lineItems;
+ if(scenario==='quantity')provider.subscription.lines[0].quantity=2;
+ if(scenario==='multiple')provider.subscription.lines.push({id:8,quantity:1});
+ if(scenario==='malformed'){provider.subscription.lines={};provider.subscription.lineItems=[{id:7,quantity:1}];}
+ if(scenario==='conflicting_aliases')provider.subscription.lines=[{id:8,quantity:1}];
+ if(scenario==='missing')delete provider.subscription.lines;
+ await assert.rejects(service.prepareTestReward(identity,id,{...operatorOptions(),apply:true,confirmOneOrder:true}),e=>e.code==='JOURNEY_TEST_PRODUCTS_CHANGED');assert.equal(provider.writes.length,0);
+});

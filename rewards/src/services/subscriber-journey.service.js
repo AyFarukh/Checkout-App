@@ -156,7 +156,16 @@ export function createSubscriberJourneyService({installationExists=shop=>Shopify
    if(verified)return {ok:true,applied:true,verified:true,replayed:true,subscriptionId,percent:expectedPercent,subtotal:subtotal(s)};
    if(prior&&prior.status!=='unknown')throw error('JOURNEY_TEST_EXISTING_ATTEMPT_REVIEW_REQUIRED');
    if(prior&&Number(prior.context?.before?.totalLineItemDiscountedPrice)!==expectedSubtotal)throw error('JOURNEY_TEST_BASELINE_CHANGED');
-   const lines=(s.lineItems||[]).map(line=>line.node||line);
+   // Admin subscription reads use lines; older responses use lineItems.
+   // Reject malformed or conflicting aliases instead of silently picking one.
+   const rawLines=s.lines===undefined?s.lineItems:s.lines;
+   if(!Array.isArray(rawLines))throw error('JOURNEY_TEST_PRODUCTS_CHANGED');
+   const lines=rawLines.map(line=>line?.node||line);
+   if(s.lines!==undefined&&s.lineItems!==undefined){
+    if(!Array.isArray(s.lineItems))throw error('JOURNEY_TEST_PRODUCTS_CHANGED');
+    const signature=rows=>JSON.stringify(rows.map(entry=>{const line=entry?.node||entry;return [String(line?.id),String(line?.variantShopifyId),Number(line?.quantity)];}).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
+    if(signature(s.lines)!==signature(s.lineItems))throw error('JOURNEY_TEST_PRODUCTS_CHANGED');
+   }
    if(lines.length!==1||Number(lines[0]?.quantity)!==1)throw error('JOURNEY_TEST_PRODUCTS_CHANGED');
    if(!prior&&Math.abs(subtotal(s)-expectedSubtotal)>0.001)throw error('JOURNEY_TEST_BASELINE_CHANGED');
    // The test starts from the existing selling-plan benefit and shipping only.
