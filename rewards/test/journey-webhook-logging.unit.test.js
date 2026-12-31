@@ -21,7 +21,7 @@ async function send({foreign=false,unsigned=false,broken=false,missingEntity=fal
  const response=await fetch(url,{method:'POST',headers,body:raw});await response.text();return response.status;
 }
 test('accepted delivery records verified signature, store and bounded subscription ID without private data',async()=>{
- entries=[];assert.equal(await send(),200);assert.equal(entries.length,1);const {shape,...receipt}=entries[0];assert.deepEqual(receipt,{event:'loop_journey_webhook',signatureVerified:true,storeVerified:true,entity:'subscription',subscriptionId:'42347174',httpStatus:200});assert.equal(shape.entityRecognized,true);assert.equal(shape.payloadActive,true);assert.equal(calls,1);
+ entries=[];assert.equal(await send(),200);assert.equal(entries.length,1);const {shape,...receipt}=entries[0];assert.deepEqual(receipt,{event:'loop_journey_webhook',signatureVerified:true,storeVerified:true,entity:'subscription',entitySource:'signed_entity',subscriptionId:'42347174',httpStatus:200});assert.equal(shape.entityRecognized,true);assert.equal(shape.payloadActive,true);assert.equal(calls,1);
 });
 test('unsigned and cross-store requests cannot produce a verified store receipt or invoke service',async()=>{
  entries=[];const beforeCalls=calls;assert.equal(await send({unsigned:true}),401);assert.equal(await send({foreign:true}),403);assert.equal(calls,beforeCalls);

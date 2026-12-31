@@ -32,13 +32,23 @@ export function createJourneyWebhookRouter(service=subscriberJourneyService,{log
    rootIdPresent:body.id!==undefined,
    rootActive:body.status==='ACTIVE'
   };
-  if(['subscription','order'].includes(entity))receipt.entity=entity;
-  const candidate=String(entity==='subscription'?p?.id:p?.subscriptionId);
+  // Some Loop deliveries use a different entity label. A complete signed
+  // subscription snapshot can identify this event without trusting topic headers.
+  // enrollFromEvent still verifies the ID, active status, customer and ownership
+  // through Loop's API before persisting anything. Never infer order/skip events.
+  const subscriptionSnapshot=p&&typeof p==='object'&&!Array.isArray(p)&&
+   p.status==='ACTIVE'&&/^[1-9]\d{0,29}$/.test(String(p.id))&&
+   p.subscriptionId===undefined&&Array.isArray(p.lineItems)&&
+   p.billingPolicy&&typeof p.billingPolicy==='object'&&!Array.isArray(p.billingPolicy);
+  const resolvedEntity=['subscription','order'].includes(entity)?entity:
+   subscriptionSnapshot?'subscription':null;
+  if(resolvedEntity){receipt.entity=resolvedEntity;receipt.entitySource=resolvedEntity===entity?'signed_entity':'signed_subscription_snapshot';}
+  const candidate=String(resolvedEntity==='subscription'?p?.id:p?.subscriptionId);
   if(/^[1-9]\d{0,29}$/.test(candidate)&&journeySubscriptionAllowed(candidate))receipt.subscriptionId=candidate;
   // Derive event type from the signed body. Delivery headers are not signed.
-  if(body.metaData?.entity==='subscription'&&p?.status==='ACTIVE'&&/^[1-9]\d*$/.test(String(p.id))){await service.enrollFromEvent(shop,String(p.id));return res.sendStatus(200);}
-  if(body.metaData?.entity==='order'&&p?.status==='PROCESSED'&&/^[1-9]\d*$/.test(String(p.subscriptionId))&&/^[1-9]\d*$/.test(String(p.id))){await service.enrollFromEvent(shop,String(p.subscriptionId),String(p.id));return res.sendStatus(200);}
-  if(body.metaData?.entity!=='order'||p?.status!=='SKIPPED')return res.sendStatus(202);
+  if(resolvedEntity==='subscription'&&p?.status==='ACTIVE'&&/^[1-9]\d*$/.test(String(p.id))){await service.enrollFromEvent(shop,String(p.id));return res.sendStatus(200);}
+  if(resolvedEntity==='order'&&p?.status==='PROCESSED'&&/^[1-9]\d*$/.test(String(p.subscriptionId))&&/^[1-9]\d*$/.test(String(p.id))){await service.enrollFromEvent(shop,String(p.subscriptionId),String(p.id));return res.sendStatus(200);}
+  if(resolvedEntity!=='order'||p?.status!=='SKIPPED')return res.sendStatus(202);
   const subscriptionId=String(p.subscriptionId||''),orderId=String(p.id||'');
   if(!/^[1-9]\d*$/.test(subscriptionId)||!/^[1-9]\d*$/.test(orderId))return res.sendStatus(422);
   if(!journeySubscriptionAllowed(subscriptionId))return res.sendStatus(202);

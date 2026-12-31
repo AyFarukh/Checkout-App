@@ -53,3 +53,25 @@ for(const [count,percent] of [[1,10],[4,20]])test(`Admin MANUAL response verifie
  assert.equal(provider.subscription.discounts[0].shopifyId,'base-benefit');
  await service.reconcile(row);assert.equal(provider.writes.length,1);
 });
+
+async function sendSnapshot(payload,entity,{unsigned=false,shop=identity.shop}={}){
+ const raw=JSON.stringify({metaData:{myshopifyDomain:shop,entity},payload});
+ return fetch(base+'/loop',{method:'POST',headers:{'Content-Type':'application/json','X-Loop-Webhook-Topic':'subscription/updated',...(!unsigned?{'X-Loop-Webhook-Signature':'v1='+createHmac('sha256','fixture-signing-key').update(raw).digest('hex')}: {})},body:raw});
+}
+const snapshot=()=>({id,status:'ACTIVE',lineItems:[],billingPolicy:{interval:'MONTH',intervalCount:3}});
+for(const label of ['provider-specific-label',undefined])test(`signed subscription snapshot handles nonstandard entity ${String(label)} with API verification`,async()=>{
+ process.env.LOOP_JOURNEY_AUTOMATION_ENABLED='false';provider.history=[paid(1),paid(2)];
+ assert.equal((await sendSnapshot(snapshot(),label)).status,200);
+ assert.equal((await sendSnapshot(snapshot(),label)).status,200);
+ assert.equal(await SubscriberJourney.countDocuments(),1);assert.equal((await SubscriberJourney.findOne()).seedCount,2);assert.equal(provider.writes.length,0);assert.equal(await JourneySkip.countDocuments(),0);
+});
+test('snapshot fallback still rejects unsigned, foreign-store and unowned subscriptions',async()=>{
+ assert.equal((await sendSnapshot(snapshot(),'other',{unsigned:true})).status,401);
+ assert.equal((await sendSnapshot(snapshot(),'other',{shop:'foreign.myshopify.com'})).status,403);
+ provider.owned=false;assert.equal((await sendSnapshot(snapshot(),'other')).status,503);
+ assert.equal(await SubscriberJourney.countDocuments(),0);assert.equal(provider.writes.length,0);
+});
+test('topic headers and incomplete snapshots cannot infer a subscription or a skip',async()=>{
+ for(const payload of [{id,status:'ACTIVE'},{...snapshot(),billingPolicy:[]},{...snapshot(),lineItems:null},{...snapshot(),subscriptionId:id},{...snapshot(),status:'SKIPPED'}])assert.equal((await sendSnapshot(payload,'other')).status,202);
+ assert.equal(await SubscriberJourney.countDocuments(),0);assert.equal(await JourneySkip.countDocuments(),0);assert.equal(provider.writes.length,0);
+});
